@@ -43,7 +43,11 @@ class PersonTracker:
         self.config = config
         self.device = device if torch.cuda.is_available() else "cpu"
         print(f"[DetectTrack] Initializing YOLOv8 model ({config.model_name}) on device {self.device}...")
-        self.model = YOLO(config.model_name)
+        try:
+            self.model = YOLO(config.model_name)
+        except Exception as err:
+            print(f"[DetectTrack] Notice: Could not load primary model '{config.model_name}' ({err}). Falling back to 'yolov8s.pt'.")
+            self.model = YOLO("yolov8s.pt")
         self.model.to(self.device)
         
         self.frame_count = 0

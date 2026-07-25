@@ -1,7 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { useSocket } from '../hooks/useSocket';
 import { Monitor, AlertOctagon, Radio, ShieldAlert, Sparkles, ShoppingBag, Trees, TrainTrack, MapPin, Clock, Activity } from 'lucide-react';
-import { reverseGeocode } from '../services/reverseGeocoding';
 
 interface Ad {
   id: number;
@@ -55,8 +54,6 @@ const FAKE_ADS: Ad[] = [
 export const BillboardDisplay: React.FC = () => {
   const { isConnected, isEmergency, emergencyPayload } = useSocket();
   const [adIndex, setAdIndex] = useState<number>(0);
-  const [locationName, setLocationName] = useState<string | null>(null);
-  const [isResolvingLocation, setIsResolvingLocation] = useState<boolean>(false);
   const [lastUpdatedTime, setLastUpdatedTime] = useState<string>(new Date().toLocaleTimeString());
 
   // Cycle through fake ads every 5 seconds when NO emergency is active
@@ -73,33 +70,6 @@ export const BillboardDisplay: React.FC = () => {
   // Update last updated timestamp whenever socket status or emergency alert changes
   useEffect(() => {
     setLastUpdatedTime(new Date().toLocaleTimeString());
-  }, [isEmergency, emergencyPayload]);
-
-  // Reverse geocoding lookup when an emergency SOS payload arrives with GPS coordinates
-  useEffect(() => {
-    if (!isEmergency || !emergencyPayload) {
-      setLocationName(null);
-      return;
-    }
-
-    const lat = emergencyPayload.latitude;
-    const lon = emergencyPayload.longitude;
-
-    if (typeof lat === 'number' && typeof lon === 'number') {
-      setIsResolvingLocation(true);
-      reverseGeocode(lat, lon)
-        .then((placeName) => {
-          setLocationName(placeName);
-        })
-        .catch(() => {
-          setLocationName(`${lat.toFixed(4)}, ${lon.toFixed(4)}`);
-        })
-        .finally(() => {
-          setIsResolvingLocation(false);
-        });
-    } else {
-      setLocationName('Location unavailable');
-    }
   }, [isEmergency, emergencyPayload]);
 
   const currentAd = FAKE_ADS[adIndex];
@@ -170,19 +140,15 @@ export const BillboardDisplay: React.FC = () => {
               {emergencyHeading}
             </h3>
 
-            {/* Geographic Location Display Section */}
+            {/* Location Display Section */}
             <div className="bg-red-900/70 border border-red-500/60 p-4 rounded-2xl max-w-xl mx-auto space-y-1 shadow-inner">
               <p className="text-xs font-bold text-red-200 uppercase tracking-widest flex items-center justify-center gap-1.5">
                 <MapPin className="w-4 h-4 text-red-300 animate-bounce" />
-                <span>Emergency reported near</span>
+                <span>Emergency Reported Location</span>
               </p>
 
               <h4 className="text-2xl font-black text-amber-200 tracking-wide uppercase">
-                {isResolvingLocation ? (
-                  <span className="animate-pulse">Resolving location coordinates...</span>
-                ) : (
-                  locationName || 'Location unavailable'
-                )}
+                Australian High Commission
               </h4>
             </div>
 

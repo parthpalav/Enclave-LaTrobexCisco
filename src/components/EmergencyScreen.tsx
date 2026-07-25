@@ -110,9 +110,13 @@ export const EmergencyScreen: React.FC<EmergencyScreenProps> = ({ payload }) => 
           </p>
         </div>
 
-        {/* Safety Directives */}
+        {/* Safety Directives & Location */}
         <div className="bg-red-900/70 border border-red-500/50 p-2.5 rounded-2xl max-w-xs w-full shadow-inner space-y-0.5">
-          <p className="text-xs font-black text-red-100 uppercase tracking-widest">
+          <p className="text-xs font-black text-amber-200 uppercase tracking-widest flex items-center justify-center gap-1">
+            <span>📍</span>
+            <span>Australian High Commission</span>
+          </p>
+          <p className="text-xs font-bold text-red-100 uppercase tracking-widest mt-1">
             Do not run. Do not push.
           </p>
           <p className="text-[11px] text-red-200">

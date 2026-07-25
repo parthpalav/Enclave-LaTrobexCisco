@@ -46,7 +46,24 @@ export const HeatmapPanel: React.FC = () => {
       const list = await heatmapApi.listCameras();
       setCameras(list);
       setApiOnline(true);
-      setSelectedCameraId((cur) => cur ?? (list[0]?.camera_id ?? null));
+      if (list.length > 0) {
+        setSelectedCameraId((cur) => cur ?? list[0].camera_id);
+      } else {
+        try {
+          const initCam = await heatmapApi.addCamera({
+            camera_id: "cam-main",
+            name: "Main CCTV Stream",
+            source: "0",
+            crowd_moderate_threshold: 3,
+            crowd_crowded_threshold: 6,
+            crowd_overcrowded_threshold: 12,
+          });
+          setCameras([initCam]);
+          setSelectedCameraId(initCam.camera_id);
+        } catch {
+          // Ignore auto-add errors if another instance added a camera concurrently
+        }
+      }
     } catch {
       setApiOnline(false);
     }
