@@ -10,12 +10,13 @@ const { IncidentStore } = require('../lib/incidentStore');
 
 const silent = { info() {}, warn() {}, success() {}, alert() {}, metrics() {} };
 const venue = { ...loadVenue(path.join(__dirname, '..', 'config', 'venue.json')), isExample: false };
-const auth = createAuth({ secret: 'test-secret', operatorPassword: 'pw', telemetryKey: 'tk' });
+const auth = createAuth({ secret: 'test-secret', operatorPassword: 'pw', accounts: [{ name: 'Tester', password: 'pw' }], telemetryKey: 'tk' });
 
-async function startRelay({ dir = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-')), crowd = null, venueOverride, liveEnabled = true } = {}) {
+async function startRelay({ dir = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-')), crowd = null, venueOverride, liveEnabled = true, authOverride = null } = {}) {
   const v = venueOverride || venue;
   const store = new IncidentStore({ dir, venueId: v.id });
-  const relay = createRelay({ venue: v, auth, store, crowd, logger: silent, liveEnabled });
+  const relayAuth = authOverride || auth;
+  const relay = createRelay({ venue: v, auth: relayAuth, store, crowd, logger: silent, liveEnabled });
   await new Promise((resolve) => relay.server.listen(0, '127.0.0.1', resolve));
   const url = `http://127.0.0.1:${relay.server.address().port}`;
   const sockets = [];

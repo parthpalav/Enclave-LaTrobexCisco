@@ -180,6 +180,11 @@ class Settings(BaseSettings):
         default_factory=lambda: _default_media_roots(),
         description="Folders that file sources may be read from. Anything else is refused.",
     )
+    allowed_stream_hosts: list[str] = Field(
+        default_factory=list,
+        description="Hosts network camera URLs may point at (e.g. the venue camera VLAN "
+        "addresses). Empty allows any host; set it in deployments.",
+    )
     analytics_persist_interval: int = Field(
         default=25,
         description="Persist analytics to the DB every N frames (throttle writes).",

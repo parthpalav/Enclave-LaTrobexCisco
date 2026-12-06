@@ -18,8 +18,10 @@ const venue = loadVenue(process.env.VENUE_CONFIG || path.join(__dirname, 'config
 const liveEnabled = process.env.LIVE_ALERTS === 'enabled';
 if (liveEnabled) {
   const problems = liveReadiness(venue);
+  if (!process.env.OPERATOR_ACCOUNTS) problems.push('OPERATOR_ACCOUNTS must name each operator (the shared password only runs drills)');
+  if (!process.env.CROWDSHIELD_SECRET) problems.push('CROWDSHIELD_SECRET must be set so sessions and sign-outs survive restarts');
   if (problems.length) {
-    console.error(`LIVE_ALERTS=enabled but the venue config is not ready for live alerts:\n - ${problems.join('\n - ')}`);
+    console.error(`LIVE_ALERTS=enabled but the relay is not ready for live alerts:\n - ${problems.join('\n - ')}`);
     process.exit(1);
   }
 } else {
@@ -36,15 +38,21 @@ if (!process.env.CROWDSHIELD_SECRET) {
   logger.warn('No CROWDSHIELD_SECRET set', 'Operator sessions will end when the relay restarts.');
 }
 
+const dataDir = process.env.DATA_DIR || path.join(__dirname, 'data');
+require('fs').mkdirSync(dataDir, { recursive: true });
 const auth = createAuth({
   secret: process.env.CROWDSHIELD_SECRET || crypto.randomBytes(32).toString('hex'),
+  revocationFile: path.join(dataDir, `revoked-sessions-${venue.id}.json`),
   operatorPassword,
   accounts,
   telemetryKey: process.env.TELEMETRY_KEY,
 });
-const store = new IncidentStore({ dir: process.env.DATA_DIR || path.join(__dirname, 'data'), venueId: venue.id });
+const store = new IncidentStore({ dir: dataDir, venueId: venue.id });
 const cameraId = process.env.CROWD_CAMERA_ID || venue.telemetry.cameraId;
-const crowd = createCrowdState({ venue, cameraId });
+let authority = 'push';
+if (process.env.CROWDVISION_URL) authority = 'poll';
+else if (process.env.SIMULATE_CROWD === '1') authority = 'simulated';
+const crowd = createCrowdState({ venue, cameraId, authority });
 const corsOrigins = process.env.CORS_ORIGINS ? process.env.CORS_ORIGINS.split(',').map((s) => s.trim()) : null;
 
 const { server, io } = createRelay({

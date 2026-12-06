@@ -32,6 +32,8 @@ function initSocketHandler(io, { auth, store, venue, logger, crowd, liveEnabled 
     socket.data = {
       token: isOperator ? token : null,
       jti: isOperator ? claims.jti : null,
+      exp: isOperator ? claims.exp : null,
+      shared: isOperator ? Boolean(claims.shared) : null,
       role: isOperator ? 'operator' : 'display',
       actor: isOperator ? claims.name : null,
       clientType: isOperator ? 'operator' : CLIENT_TYPES.includes(clientType) ? clientType : 'attendee',
@@ -121,12 +123,21 @@ function initSocketHandler(io, { auth, store, venue, logger, crowd, liveEnabled 
     rosterUpdate();
 
     // The token is checked again on every command, so an expired or signed-out session cannot keep acting.
-    const sessionValid = () => {
-      if (auth.verify(socket.data.token)) return true;
+    const endSession = () => {
       socket.emit('session-ended', { reason: 'expired_or_revoked' });
       setImmediate(() => socket.disconnect(true));
+    };
+    const sessionValid = () => {
+      if (auth.verify(socket.data.token)) return true;
+      endSession();
       return false;
     };
+    // An idle operator socket leaves the operator room when its session expires, not at its next command.
+    if (role === 'operator') {
+      const expiry = setTimeout(endSession, Math.max(0, socket.data.exp - Date.now()));
+      expiry.unref?.();
+      socket.on('disconnect', () => clearTimeout(expiry));
+    }
 
     socket.on('incident:raise', (data = {}, ack) => {
       if (role !== 'operator') return reply(ack, { ok: false, error: 'forbidden' });
@@ -139,6 +150,8 @@ function initSocketHandler(io, { auth, store, venue, logger, crowd, liveEnabled 
       if (source === 'seismos-drill' && mode !== 'drill') return reply(ack, { ok: false, error: 'simulator_must_be_drill' });
       // Live alerts need LIVE_ALERTS=enabled and a venue that passed liveReadiness at startup.
       if (mode === 'live' && !liveEnabled) return reply(ack, { ok: false, error: 'live_disabled' });
+      // A live alert must be traceable to a person, so the shared password can only run drills.
+      if (mode === 'live' && socket.data.shared) return reply(ack, { ok: false, error: 'named_account_required' });
 
       const requestId = typeof data.requestId === 'string' ? data.requestId.slice(0, 80) : null;
       const replaces = typeof data.replaces === 'string' ? data.replaces : null;

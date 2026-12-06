@@ -32,6 +32,17 @@ def test_source_policy(settings, tmp_path):
             validate_source(bad, settings)
 
 
+def test_stream_hosts_and_credentials(settings):
+    from app.services.camera_service import redact_source
+
+    settings.allowed_stream_hosts = ["10.0.0.5"]
+    assert validate_source("rtsp://user:pw@10.0.0.5/s", settings)
+    with pytest.raises(InvalidSource):
+        validate_source("rtsp://evil.example/s", settings)
+    assert redact_source("rtsp://user:pw@10.0.0.5:554/s") == "rtsp://***@10.0.0.5:554/s"
+    assert redact_source("0") == "0"
+
+
 def test_source_kind_labels():
     assert source_kind("0") == "device"
     assert source_kind("rtsp://x") == "network"
