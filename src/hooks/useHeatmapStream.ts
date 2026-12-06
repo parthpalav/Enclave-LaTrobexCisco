@@ -16,10 +16,9 @@ export function useHeatmapStream(cameraId: string | null): HeatmapStreamState {
   const retryRef = useRef<number>(1000);
 
   useEffect(() => {
-    if (!cameraId) {
-      setState({ connected: false });
-      return;
-    }
+    // Never carry a previous camera's picture or count over to a new selection.
+    setState({ connected: false });
+    if (!cameraId) return;
 
     let closed = false;
     let timer: ReturnType<typeof setTimeout>;
@@ -36,14 +35,19 @@ export function useHeatmapStream(cameraId: string | null): HeatmapStreamState {
 
         ws.onmessage = (ev) => {
           try {
-            const msg = JSON.parse(ev.data) as LiveFrame | { error: string };
+            const msg = JSON.parse(ev.data) as LiveFrame | { error: string } | { type: "status"; status: CameraStatus };
             if ("error" in msg) return;
+            if ("type" in msg && msg.type === "status") {
+              setState((s) => ({ ...s, connected: true, status: msg.status }));
+              return;
+            }
+            const frame = msg as LiveFrame;
             setState({
               connected: true,
-              image: msg.image,
-              rawImage: msg.raw_image,
-              analytics: msg.analytics,
-              status: msg.status,
+              image: frame.image,
+              rawImage: frame.raw_image,
+              analytics: frame.analytics,
+              status: frame.status,
             });
           } catch {
             /* ignore malformed frames */

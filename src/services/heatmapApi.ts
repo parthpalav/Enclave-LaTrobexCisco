@@ -3,31 +3,22 @@ import type { AddCameraPayload, Analytics, CameraStatus } from "../types/heatmap
 const PREFIX = "/api/v1";
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const url = `${PREFIX}${path}`;
-  try {
-    const res = await fetch(url, {
-      headers: { "Content-Type": "application/json" },
-      ...init,
-    });
-    if (!res.ok) {
-      const detail = await res.text();
-      throw new Error(`${res.status}: ${detail}`);
+  // One attempt only: retrying a POST could add or remove a camera twice.
+  const res = await fetch(`${PREFIX}${path}`, {
+    headers: { "Content-Type": "application/json" },
+    ...init,
+  });
+  if (!res.ok) {
+    let detail = res.statusText;
+    try {
+      const body = await res.json();
+      detail = typeof body.detail === "string" ? body.detail : JSON.stringify(body.detail ?? body);
+    } catch {
+      /* keep status text */
     }
-    return res.json() as Promise<T>;
-  } catch {
-    // Direct fallback if proxy is bypassed
-    const host = typeof window !== "undefined" && window.location.hostname ? window.location.hostname : "localhost";
-    const directUrl = `http://${host}:8000/api/v1${path}`;
-    const res = await fetch(directUrl, {
-      headers: { "Content-Type": "application/json" },
-      ...init,
-    });
-    if (!res.ok) {
-      const detail = await res.text();
-      throw new Error(`${res.status}: ${detail}`);
-    }
-    return res.json() as Promise<T>;
+    throw new Error(detail);
   }
+  return res.json() as Promise<T>;
 }
 
 export const heatmapApi = {
