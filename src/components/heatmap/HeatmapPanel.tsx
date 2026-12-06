@@ -512,7 +512,7 @@ export const HeatmapPanel: React.FC = () => {
                     <p className="text-[11px] text-rose-400 font-mono truncate">{formError}</p>
                   ) : (
                     <span className="text-[10px] text-slate-500 font-mono">
-                      Target: /Users/parthspalav/Downloads/video.mp4
+                      Webcam index, RTSP/HTTP URL or a file path on the server
                     </span>
                   )}
 
