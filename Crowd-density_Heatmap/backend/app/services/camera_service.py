@@ -8,10 +8,11 @@ this manager; it never touches pipelines directly.
 from __future__ import annotations
 
 import threading
+from pathlib import Path
 
 from app.core.config import Settings, get_settings
 from app.core.logger import get_logger
-from app.services.stream_service import CameraPipeline
+from app.services.stream_service import NETWORK_SCHEMES, CameraPipeline
 
 logger = get_logger(__name__)
 
@@ -22,6 +23,33 @@ class CameraNotFound(Exception):
 
 class CameraLimitReached(Exception):
     pass
+
+
+class InvalidSource(Exception):
+    pass
+
+
+def validate_source(source: str, settings: Settings) -> str:
+    """Accept a device index, a network stream URL, or a file inside an approved media root."""
+    s = source.strip()
+    if not s:
+        raise InvalidSource("Source is empty")
+    if s.isdigit():
+        return s
+    if s.lower().startswith(NETWORK_SCHEMES):
+        return s
+    if "://" in s:
+        raise InvalidSource("Only rtsp, rtsps, http, https and rtmp streams are supported")
+    roots = [Path(r).resolve() for r in settings.media_roots]
+    candidate = Path(s)
+    candidates = [candidate] if candidate.is_absolute() else [r / candidate for r in roots]
+    for path in candidates:
+        resolved = path.resolve()
+        if any(resolved.is_relative_to(root) for root in roots) and resolved.is_file():
+            return str(resolved)
+    raise InvalidSource(
+        "File sources must exist inside an approved media folder: " + ", ".join(map(str, roots))
+    )
 
 
 class CameraManager:
@@ -36,22 +64,21 @@ class CameraManager:
         self, camera_id: str, source: str, crowd_thresholds: dict | None = None
     ) -> CameraPipeline:
         with self._lock:
-            get_settings.cache_clear()
-            self.settings = Settings()
-            if camera_id in self._pipelines:
-                # Idempotent: restart if the same id is re-added.
-                self._pipelines[camera_id].stop()
-                del self._pipelines[camera_id]
-            if len(self._pipelines) >= self.settings.max_cameras:
+            replacing = self._pipelines.get(camera_id)
+            if replacing is None and len(self._pipelines) >= self.settings.max_cameras:
                 raise CameraLimitReached(
                     f"Maximum of {self.settings.max_cameras} cameras reached"
                 )
+            # Build the replacement first; if it fails (bad model, bad source) the
+            # existing feed keeps running untouched.
             pipeline = CameraPipeline(
                 camera_id, source, self.settings, crowd_thresholds=crowd_thresholds
             )
             pipeline.start()
             self._pipelines[camera_id] = pipeline
-            return pipeline
+        if replacing is not None:
+            replacing.stop()
+        return pipeline
 
     def remove(self, camera_id: str) -> None:
         with self._lock:
