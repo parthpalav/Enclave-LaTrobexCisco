@@ -14,7 +14,7 @@ const LOGIN_MAX_FAILURES = 5;
 /**
  * Builds the relay without listening, so tests can start it on a random port.
  */
-function createRelay({ venue, auth, store, crowd = null, logger = defaultLogger, staticDir = null, corsOrigins = null, trustProxy = null, liveEnabled = false }) {
+function createRelay({ venue, auth, store, crowd = null, logger = defaultLogger, staticDir = null, corsOrigins = null, trustProxy = null, liveEnabled = false, managedDisplays = [] }) {
   const app = express();
   app.disable('x-powered-by');
   // Behind a reverse proxy, use the client address it forwards so login limits apply per client.
@@ -148,7 +148,7 @@ function createRelay({ venue, auth, store, crowd = null, logger = defaultLogger,
     cors: corsOrigins ? { origin: corsOrigins.includes('*') ? true : corsOrigins } : undefined,
     transports: ['websocket', 'polling'],
   });
-  sockets = initSocketHandler(io, { auth, store, venue, logger, crowd, liveEnabled });
+  sockets = initSocketHandler(io, { auth, store, venue, logger, crowd, liveEnabled, managedDisplays });
 
   // Re-send crowd state on a timer so screens notice when a feed goes stale.
   if (crowd) {

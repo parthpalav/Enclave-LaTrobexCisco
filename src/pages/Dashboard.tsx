@@ -26,6 +26,8 @@ const ERROR_TEXT: Record<string, string> = {
   simulator_must_be_drill: 'The simulator can only start drills.',
   not_found: 'That alert no longer exists.',
   named_account_required: 'Live alerts need a named operator account. The shared password can only run drills.',
+  invalid_phase: 'That step does not apply to this alert any more.',
+  incident_cleared: 'That alert has already been cleared.',
   live_disabled: 'Live alerts are off on this relay. Run a drill, or enable live alerts with an approved venue file.',
   session_expired: 'Your session has ended. Sign in again.',
   request_id_reused: 'That retry did not match the original command. Start the action again.',
@@ -71,7 +73,7 @@ interface OperatorConsoleProps {
 }
 
 const OperatorConsole: React.FC<OperatorConsoleProps> = ({ token, onSignOut }) => {
-  const { isConnected, venue, incidents, devices, receipts, crowd, raiseIncident, clearIncident } = useSocket({
+  const { isConnected, venue, incidents, devices, receipts, crowd, raiseIncident, clearIncident, setIncidentPhase } = useSocket({
     clientType: 'operator',
     token,
     onUnauthorized: () => onSignOut('Your session has expired. Sign in again.'),
@@ -126,9 +128,15 @@ const OperatorConsole: React.FC<OperatorConsoleProps> = ({ token, onSignOut }) =
       stopEmergencySpeech();
       return;
     }
-    if (spokenRef.current === primary.id) return;
-    spokenRef.current = primary.id;
-    speakEmergency(`${primary.mode === 'drill' ? 'This is a drill. ' : ''}${primary.message.speech}`);
+    const key = `${primary.id}:${primary.phase}`;
+    if (spokenRef.current === key) return;
+    const isUpdate = spokenRef.current?.startsWith(`${primary.id}:`);
+    spokenRef.current = key;
+    const point = primary.message.assemblyPoint;
+    const text = isUpdate
+      ? `The shaking has stopped. ${point ? `Walk calmly to ${point.name}.` : 'Follow staff directions.'}`
+      : primary.message.speech;
+    speakEmergency(`${primary.mode === 'drill' ? 'This is a drill. ' : ''}${text}`);
   }, [primary]);
 
   useEffect(() => () => stopEmergencySpeech(), []);
@@ -160,6 +168,13 @@ const OperatorConsole: React.FC<OperatorConsoleProps> = ({ token, onSignOut }) =
       return addToast('error', `Kept the active ${label}. Nothing changed.`);
     }
     report(result, mode === 'live' ? 'Live alert raised and saved.' : 'Drill started.');
+  };
+
+  const handleEvacuate = async (incident: Incident) => {
+    const result = await attempt(`phase:${incident.id}:evacuate`, (requestId, issuedAt) =>
+      setIncidentPhase(incident.id, 'evacuate', requestId, issuedAt),
+    );
+    report(result, 'Routes sent to every screen.');
   };
 
   const handleClear = async (incident: Incident) => {
@@ -221,8 +236,20 @@ const OperatorConsole: React.FC<OperatorConsoleProps> = ({ token, onSignOut }) =
             </span>
             {delivery && (
               <span className="font-mono">
-                {delivery.revision === incident.revision ? `received ${delivery.received} · shown ${delivery.rendered}` : 'waiting for screens'}
+                {delivery.revision === incident.revision
+                  ? `received ${delivery.received} · drawn on ${delivery.rendered}${
+                      delivery.managed ? ` · enrolled ${delivery.managed.rendered}/${delivery.managed.expected}` : ''
+                    }`
+                  : 'waiting for screens'}
               </span>
+            )}
+            {incident.phase === 'shelter' && (
+              <button
+                onClick={() => handleEvacuate(incident)}
+                className="inline-flex items-center gap-1 rounded-lg bg-amber-400 hover:bg-amber-300 px-3 py-1 font-bold text-slate-950"
+              >
+                Shaking stopped: send routes
+              </button>
             )}
             <button
               onClick={() => handleClear(incident)}

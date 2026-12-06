@@ -55,14 +55,14 @@ const FAKE_ADS: Ad[] = [
 export const BillboardDisplay: React.FC = () => {
   const [params] = useSearchParams();
   const audience = params.get('audience') === 'drill' ? 'drill' : 'live';
-  const { isConnected, venue, activeIncident, reportRendered } = useSocket({ clientType: 'billboard', audience });
+  const { isConnected, venue, ownIncident, activeIncident, reportRendered } = useSocket({ clientType: 'billboard', audience });
   const isEmergency = Boolean(activeIncident);
 
+  // Every revision this screen shows is reported, including a phase change and the all-clear.
   useEffect(() => {
-    if (activeIncident) reportRendered(activeIncident);
-    // Report once per incident id; later revisions of the same incident are a clear, not a new alert.
+    if (ownIncident) reportRendered(ownIncident);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeIncident?.id, reportRendered]);
+  }, [ownIncident?.id, ownIncident?.revision, reportRendered]);
   const [adIndex, setAdIndex] = useState<number>(0);
   const [lastUpdatedTime, setLastUpdatedTime] = useState<string>(new Date().toLocaleTimeString());
 
@@ -153,11 +153,13 @@ export const BillboardDisplay: React.FC = () => {
             <div className="bg-red-900/70 border border-red-500/60 p-4 rounded-2xl max-w-xl mx-auto space-y-1 shadow-inner">
               <p className="text-xs font-bold text-red-200 uppercase tracking-widest flex items-center justify-center gap-1.5">
                 <MapPin className="w-4 h-4 text-red-300 animate-bounce" />
-                <span>Assembly area</span>
+                <span>{activeIncident?.phase === 'shelter' ? 'Until staff say it is safe' : 'Assembly area'}</span>
               </p>
 
               <h4 className="text-2xl font-black text-amber-200 tracking-wide uppercase">
-                {venue?.assemblyPoints[0]?.name ?? 'Follow staff directions'}
+                {activeIncident?.phase === 'shelter'
+                  ? 'Stay where you are'
+                  : (message?.assemblyPoint?.name ?? 'Follow staff directions')}
               </h4>
             </div>
 
@@ -169,6 +171,11 @@ export const BillboardDisplay: React.FC = () => {
           <div className="bg-red-900/80 border border-red-500 px-6 py-2 rounded-2xl text-xs font-mono text-white font-bold tracking-widest">
             RAISED AT {formattedTime}
           </div>
+          {!isConnected && (
+            <div role="status" className="bg-slate-900 border border-slate-400 px-6 py-2 rounded-2xl text-sm font-bold text-white">
+              CONNECTION LOST · THIS ALERT MAY BE OUT OF DATE · FOLLOW STAFF DIRECTIONS
+            </div>
+          )}
         </main>
       ) : (
         /* Normal State: Cycling Advertisements */

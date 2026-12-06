@@ -1,14 +1,15 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useRef } from 'react';
 import { AlertOctagon, Flame, Navigation, Cross, Loader2, AlertCircle, Activity } from 'lucide-react';
 import type { Incident } from '../hooks/useSocket';
 import { useHospitalNavigation } from '../hooks/useHospitalNavigation';
 
 interface EmergencyScreenProps {
   incident: Incident;
+  isConnected: boolean;
   onRendered?: (incident: Incident) => void;
 }
 
-export const EmergencyScreen: React.FC<EmergencyScreenProps> = ({ incident, onRendered }) => {
+export const EmergencyScreen: React.FC<EmergencyScreenProps> = ({ incident, isConnected, onRendered }) => {
   const audioCtxRef = useRef<AudioContext | null>(null);
   const {
     isLoading,
@@ -17,14 +18,11 @@ export const EmergencyScreen: React.FC<EmergencyScreenProps> = ({ incident, onRe
     fallbackUrl,
     navigateToNearestHospital,
   } = useHospitalNavigation();
-  // During an earthquake people must stay put; routes appear only once they say the shaking has stopped.
-  const [shakingStopped, setShakingStopped] = useState(false);
-
+  // Every revision (a phase change too) is reported once it is on screen.
   useEffect(() => {
     onRendered?.(incident);
-    // Mount effects run once per incident because the parent keys this screen by incident id.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [incident.revision]);
 
   useEffect(() => {
     // 1. Device Vibration
@@ -77,7 +75,8 @@ export const EmergencyScreen: React.FC<EmergencyScreenProps> = ({ incident, onRe
     ? `https://www.google.com/maps/dir/?api=1&destination=${point.latitude},${point.longitude}`
     : null;
   const formattedTime = new Date(incident.raisedAt).toLocaleTimeString();
-  const showRoutes = !isEarthquake || shakingStopped;
+  // During an earthquake people stay put; routes appear only when an operator moves the incident on.
+  const showRoutes = incident.phase !== 'shelter';
   // A drill must never ring real venue security or send people to hospital.
   const showHelpActions = !isDrill;
   const bannerTitle = `${isDrill ? 'DRILL · ' : ''}${message.title}`;
@@ -92,6 +91,11 @@ export const EmergencyScreen: React.FC<EmergencyScreenProps> = ({ incident, onRe
         isDrill ? 'bg-amber-950 border-amber-500' : 'bg-red-950 border-red-600 motion-safe:animate-pulse'
       }`}
     >
+      {!isConnected && (
+        <p role="status" className="mb-3 rounded-xl bg-slate-900 border border-slate-500 px-3 py-2 text-center text-sm font-bold text-white">
+          Connection lost. This alert may be out of date. Follow staff directions.
+        </p>
+      )}
       {isDrill && (
         <p className="mb-3 rounded-xl bg-amber-500 px-3 py-2 text-center text-sm font-black uppercase tracking-widest text-amber-950">
           Drill · this is an exercise, not a real emergency
@@ -151,13 +155,10 @@ export const EmergencyScreen: React.FC<EmergencyScreenProps> = ({ incident, onRe
             <h3 className="text-sm font-bold tracking-wide">Safe Evacuation & Medical Help</h3>
           </div>
 
-          {isEarthquake && !shakingStopped && (
-            <button
-              onClick={() => setShakingStopped(true)}
-              className="w-full py-3 px-4 bg-amber-200 hover:bg-amber-100 text-slate-900 font-extrabold text-sm rounded-2xl border border-amber-400"
-            >
-              The shaking has stopped: show the way out
-            </button>
+          {!showRoutes && (
+            <p className="w-full py-3 px-4 bg-amber-200 text-slate-900 font-extrabold text-sm rounded-2xl border border-amber-400 text-center">
+              Stay where you are. Directions will appear here when staff say it is safe to move.
+            </p>
           )}
 
           {showRoutes && mapsUrl && (

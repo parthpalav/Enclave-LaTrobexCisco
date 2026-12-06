@@ -37,7 +37,8 @@ npm test
 | `CROWDVISION_URL`, `CROWD_CAMERA_ID` | Poll one CrowdVision camera (URL includes `/api/v1`) |
 | `TELEMETRY_KEY` | Lets a camera service push readings to `POST /relay/telemetry` |
 | `SIMULATE_CROWD=1` | Random demo numbers, shown only to operators and drill screens |
-| `DATA_DIR` | Incident state and audit log (default `server/data`) |
+| `DATA_DIR` | Incident state, audit log and saved sign-outs (default `server/data`) |
+| `MANAGED_DISPLAYS` | Enrolled billboards `id:key,id:key`; a wrong key is refused, and receipts report expected vs drawn |
 | `PORT`, `HOST`, `CORS_ORIGINS`, `STATIC_DIR`, `TRUST_PROXY` | Bind address, allowed origins, built dashboard to serve, proxy trust |
 
 ## Incidents
@@ -46,6 +47,9 @@ npm test
 - A change is applied to a copy, written to a temp file and renamed, then broadcast. If the write fails nothing changes.
 - Each command carries a `requestId` and the time it was first issued (`issuedAt`, ms). The outcome of every accepted command, no-ops included, is saved in the same write for 24 hours. A retry returns that outcome; a different command or operator with the same id gets `request_id_reused`; an id older than the window gets `request_expired`.
 - Raising a different hazard while one is active needs `replaces: <active id>`, otherwise `active_incident_exists`.
+- Each incident freezes the venue wording, assembly point, help contact and `venueRevision` (hash of the venue file) at raise time, so every screen and the speech agree even if the venue file changes.
+- Earthquakes start in phase `shelter` (no routes). An operator moves them to `evacuate` with `incident:phase`, which is a new revision every screen follows.
+- Displays report `received` and `rendered` for every revision, the all-clear included. "Rendered" means the screen drew it, not that someone read it.
 - Audit entries are written in the same commit and appended to `audit-<venue>.jsonl` afterwards.
 
 ## Socket.IO
@@ -56,6 +60,7 @@ Operators connect with `auth: { token }`; screens with `auth: { clientType, audi
 | --- | --- | --- |
 | operator → relay | `incident:raise` (ack) | `{ hazard, mode, source, requestId, issuedAt, replaces? }` |
 | operator → relay | `incident:clear` (ack) | `{ incidentId, requestId, issuedAt }` |
+| operator → relay | `incident:phase` (ack) | `{ incidentId, phase: "evacuate", requestId, issuedAt }` |
 | screen → relay | `incident:receipt` | `{ incidentId, revision, stage: "received" \| "rendered" }` |
 | relay → client | `session`, `incident-snapshot`, `incident`, `crowd-state` | venue, active incidents on connect, changes, crowd level |
 | relay → operators | `devices`, `incident-receipts`, `session-ended` | connected screens, receipt counts, token expired or revoked |

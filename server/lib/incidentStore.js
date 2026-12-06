@@ -161,6 +161,7 @@ class IncidentStore {
         clearedBy: null,
         clearedAt: null,
         supersedes: isActive ? active.id : null,
+        phase: hazard === 'EARTHQUAKE' ? 'shelter' : 'evacuate',
         message,
       };
       return { incident: created, requestId, fingerprint, audit: { action: 'raise', mode, hazard, source, actor, supersedes: created.supersedes } };
@@ -190,6 +191,27 @@ class IncidentStore {
       audit: { action: 'clear', mode: incident.mode, actor },
     }));
     return { incident: cleared, changed: true };
+  }
+
+  /** Moves an active incident to its next phase (shelter -> evacuate). A new revision every screen follows. */
+  setPhase({ incidentId, phase, actor, requestId = null, issuedAt }) {
+    const fingerprint = `phase:${actor}:${incidentId}:${phase}`;
+    const repeat = this._repeat(requestId, fingerprint, issuedAt);
+    if (repeat) return repeat;
+
+    const incident = this.findById(incidentId);
+    if (!incident) throw new CommandError('not_found');
+    if (incident.state !== 'active') throw new CommandError('incident_cleared', incident);
+    if (incident.phase === phase) return this._noop(incident, requestId, fingerprint);
+    if (incident.phase !== 'shelter' || phase !== 'evacuate') throw new CommandError('invalid_phase', incident);
+
+    const updated = this._commit((next) => ({
+      incident: { ...incident, phase, revision: ++next.revision, phaseChangedBy: actor, phaseChangedAt: this.now().toISOString() },
+      requestId,
+      fingerprint,
+      audit: { action: 'phase', mode: incident.mode, phase, actor },
+    }));
+    return { incident: updated, changed: true };
   }
 
   recentAudit(limit = 50) {
