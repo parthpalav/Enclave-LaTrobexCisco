@@ -6,7 +6,7 @@ to the database (see ``Settings.store_raw_video``, disabled by default).
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from sqlalchemy import (
     JSON,
@@ -24,7 +24,7 @@ from app.database.session import Base
 
 
 def _utcnow() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 class Camera(Base):
@@ -40,10 +40,10 @@ class Camera(Base):
     enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
 
-    analytics: Mapped[list["FrameAnalytics"]] = relationship(
+    analytics: Mapped[list[FrameAnalytics]] = relationship(
         back_populates="camera", cascade="all, delete-orphan"
     )
-    alerts: Mapped[list["Alert"]] = relationship(
+    alerts: Mapped[list[Alert]] = relationship(
         back_populates="camera", cascade="all, delete-orphan"
     )
 
@@ -67,7 +67,7 @@ class FrameAnalytics(Base):
     movement_index: Mapped[float] = mapped_column(Float, default=0.0)
     fps: Mapped[float] = mapped_column(Float, default=0.0)
 
-    camera: Mapped["Camera"] = relationship(back_populates="analytics")
+    camera: Mapped[Camera] = relationship(back_populates="analytics")
 
 
 class HeatmapHistory(Base):
@@ -104,4 +104,4 @@ class Alert(Base):
     max_density: Mapped[float] = mapped_column(Float, default=0.0)
     acknowledged: Mapped[bool] = mapped_column(Boolean, default=False)
 
-    camera: Mapped["Camera"] = relationship(back_populates="alerts")
+    camera: Mapped[Camera] = relationship(back_populates="alerts")

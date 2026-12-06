@@ -24,3 +24,14 @@ runs/
 .idea/
 
 .DS_Store
+
+# Dependencies and build output (install with npm ci)
+node_modules/
+dist/
+
+# Model weights are downloaded by scripts/fetch_models.sh, never committed
+*.pt
+
+# Local secrets and runtime state
+.env
+server/data/

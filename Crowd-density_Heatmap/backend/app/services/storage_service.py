@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import select
 
@@ -132,7 +132,7 @@ class StorageService:
         try:
             record = models.FrameAnalytics(
                 camera_id=payload["camera_id"],
-                timestamp=datetime.fromtimestamp(payload["timestamp"], tz=timezone.utc),
+                timestamp=datetime.fromtimestamp(payload["timestamp"], tz=UTC),
                 people_count=payload["people_count"],
                 density_score=payload["density_score"],
                 average_density=payload["average_density"],
@@ -175,7 +175,7 @@ class StorageService:
         if not self._db_ok:
             return []
         try:
-            since = datetime.now(timezone.utc) - timedelta(minutes=minutes)
+            since = datetime.now(UTC) - timedelta(minutes=minutes)
             async with SessionLocal() as session:
                 rows = await session.scalars(
                     select(models.FrameAnalytics)
@@ -285,7 +285,7 @@ async def persistence_loop(
 
         try:
             await asyncio.wait_for(stop_event.wait(), timeout=period)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             pass
 
     logger.info("Persistence loop stopped")

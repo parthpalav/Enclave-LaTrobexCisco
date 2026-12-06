@@ -402,7 +402,7 @@ stateDiagram-v2
 ├── config.yaml           # control-room pipeline settings
 ├── data/                 # camera slots, calibrations, synthetic sample video
 ├── tests/                # tests for the Flask control room
-├── yolov8m.pt            # YOLOv8 medium weights used by the control room
+├── scripts/fetch_models.sh  # Downloads and verifies yolov8s.pt for both engines
 └── docs/screenshots/     # images used in this README
 ```
 
@@ -442,7 +442,7 @@ cp .env.example .env                 # engine settings (defaults work out of the
 cd ../..
 ```
 
-YOLO weights: `yolov8m.pt` (control room) is in the repo root and `yolo11m.pt` (heatmap engine) is in `Crowd-density_Heatmap/backend/`. If a weights file is missing, Ultralytics downloads it on first run. That needs internet access.
+YOLO weights are not committed. Run `scripts/fetch_models.sh` once. It downloads `yolov8s.pt` and checks its SHA-256. Both engines use that file by default. Copy or symlink it into `Crowd-density_Heatmap/backend/` when you run the heatmap engine from there.
 
 ### 2. Web app (React dashboard)
 
@@ -787,7 +787,6 @@ This is a hackathon prototype. Read these before relying on it.
 - **No authentication.** Anyone on the network who can reach port 5001 can raise or clear an SOS, and CORS is open (`*`). Run it only on a trusted network.
 - **Make Call, Send SMS and Flood detection** are UI placeholders.
 - **SEISMOS is a simulation**, not a connection to a real seismic network.
-- `yolov8m.pt` is about 52 MB. GitHub warns about files over 50 MB, and you may prefer to let Ultralytics download it on first run instead.
 - Hospital lookup and reverse geocoding call public OpenStreetMap services (Overpass, Nominatim) and need internet access.
 
 ---

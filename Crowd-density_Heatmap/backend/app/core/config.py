@@ -58,11 +58,11 @@ class Settings(BaseSettings):
     # Detection model (YOLO)
     # ------------------------------------------------------------------ #
     yolo_model: str = Field(
-        default="yolo11m.pt",
-        description="Primary model weights (YOLOv11 Medium for high accuracy).",
+        default="yolov8s.pt",
+        description="Primary model weights. Fetch with scripts/fetch_models.sh (checksum pinned).",
     )
     yolo_fallback_model: str = Field(
-        default="yolov8m.pt",
+        default="yolov8n.pt",
         description="Fallback weights if the primary fails to load.",
     )
     yolo_device: str = Field(
@@ -78,7 +78,7 @@ class Settings(BaseSettings):
     yolo_iou: float = Field(default=0.55, ge=0.0, le=1.0)
     yolo_imgsz: int = Field(
         default=1024,
-        description="Higher inference resolution (1024px) for detecting distant crowd faces/bodies.",
+        description="Inference resolution; 1024px helps with distant people.",
     )
     person_class_id: int = Field(default=0, description="COCO class id for 'person'.")
     yolo_max_det: int = Field(

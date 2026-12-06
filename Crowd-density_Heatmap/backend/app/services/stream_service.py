@@ -12,7 +12,6 @@ the async API/WebSocket layer to read without blocking the event loop.
 
 from __future__ import annotations
 
-import os
 import threading
 import time
 from dataclasses import asdict
@@ -135,17 +134,7 @@ class CameraPipeline:
     def _open_capture(self) -> cv2.VideoCapture:
         parsed = _parse_source(self.source)
         cap = cv2.VideoCapture(parsed)
-        if isinstance(parsed, int) and not cap.isOpened():
-            fallback_paths = [
-                "/Users/parthspalav/Downloads/video.mp4",
-                os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..", "..", "data", "sample_crowd.mp4")),
-            ]
-            for fb in fallback_paths:
-                if os.path.exists(fb):
-                    logger.warning("Camera index %s unavailable/locked; falling back to %s", parsed, fb)
-                    cap = cv2.VideoCapture(fb)
-                    if cap.isOpened():
-                        break
+        # No silent fallback: a missing camera must show up as a failed source.
 
         # Keep latency low on RTSP by minimising the buffer.
         try:

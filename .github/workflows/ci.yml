@@ -1,0 +1,75 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  dashboard:
+    name: Dashboard lint and build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run build
+
+  crowdvision-backend:
+    name: CrowdVision backend tests
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: Crowd-density_Heatmap/backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install dependencies (CPU torch)
+        run: |
+          python -m pip install --upgrade pip
+          pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+          pip install -r requirements.txt pytest pytest-asyncio ruff
+      - name: Fetch pinned weights
+        run: ../../scripts/fetch_models.sh "$PWD"
+      - run: ruff check app
+      - run: pytest -q
+
+  crowdvision-frontend:
+    name: CrowdVision frontend build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: Crowd-density_Heatmap/frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: Crowd-density_Heatmap/frontend/package-lock.json
+      - run: npm ci
+      - run: npm run build
+
+  control-room:
+    name: Control room tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install dependencies (CPU torch)
+        run: |
+          python -m pip install --upgrade pip
+          pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+          pip install -r requirements.txt pytest
+      - run: scripts/fetch_models.sh
+      - run: pytest -q tests
