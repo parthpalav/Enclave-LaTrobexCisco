@@ -5,7 +5,7 @@ import argparse
 import numpy as np
 import re
 from flask import Flask, render_template, Response, jsonify, request
-from multi_camera_manager import MultiCameraManager
+from multi_camera_manager import STALE_RESULT_SEC, MultiCameraManager
 from camera_tokens import CameraTokens
 
 app = Flask(__name__, template_folder="templates")
@@ -59,19 +59,40 @@ def camera_token_error(camera_id: str):
     token = request.headers.get("X-Camera-Token")
     if camera_tokens.check(camera_id, token):
         return None
+    if camera_tokens.is_revoked(camera_id):
+        # An operator removed this camera; it stays out until someone enrolls it again on purpose.
+        return jsonify({"error": "revoked", "message": "this camera was removed by an operator; enroll it again to use it",
+                        "camera_id": camera_id}), 401
     if camera_tokens.is_enrolled(camera_id) or REQUIRE_CAMERA_TOKENS:
         return jsonify({"error": "this camera needs its enrollment token", "camera_id": camera_id}), 401
     return None
 
 
+def no_signal_frame(last_frame_time: float):
+    """A plain frame that says the feed is stale, so a viewer never keeps an old picture as if live."""
+    img = np.full((360, 640, 3), 40, np.uint8)
+    seen = time.strftime("%H:%M:%S", time.localtime(last_frame_time)) if last_frame_time else "never"
+    cv2.putText(img, "NO SIGNAL", (190, 170), cv2.FONT_HERSHEY_SIMPLEX, 1.4, (80, 80, 255), 3)
+    cv2.putText(img, f"last frame {seen}", (200, 220), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (220, 220, 220), 2)
+    return img
+
+
 def generate_camera_stream(worker):
-    """MJPEG for one worker. Sends each new frame once and ends when the camera is removed or replaced."""
+    """MJPEG for one worker. Sends each new frame once, a NO SIGNAL frame when it goes stale,
+    and ends when the camera is removed or replaced."""
     last_seq = None
+    showing_stale = False
     while camera_manager.workers.get(worker.camera_id) is worker:
         seq, frame = worker.get_stream_frame_with_seq()
-        if frame is not None and seq != last_seq:
+        stale = time.time() - (worker.last_frame_time or 0) > STALE_RESULT_SEC
+        out = None
+        if stale and not showing_stale:
+            out, showing_stale = no_signal_frame(worker.last_frame_time), True
+        elif not stale and frame is not None and seq != last_seq:
+            out, showing_stale = frame, False
             last_seq = seq
-            ret, buffer = cv2.imencode('.jpg', frame, [int(cv2.IMWRITE_JPEG_QUALITY), 70])
+        if out is not None:
+            ret, buffer = cv2.imencode('.jpg', out, [int(cv2.IMWRITE_JPEG_QUALITY), 70])
             if ret:
                 yield (b'--frame\r\n'
                        b'Content-Type: image/jpeg\r\n\r\n' + buffer.tobytes() + b'\r\n')
@@ -200,10 +221,20 @@ def add_camera():
 
 @app.route('/api/remove_camera', methods=['POST'])
 def remove_camera():
+    """Stop a camera and revoke its upload grant, so a sender that keeps going can not bring it back."""
     cam_id = str((request.get_json(silent=True) or {}).get("camera_id", ""))
+    if not CAMERA_ID_RE.fullmatch(cam_id):
+        return jsonify({"success": False, "error": "invalid camera_id"}), 400
+    camera_tokens.revoke(cam_id)
     if not camera_manager.remove_camera(cam_id):
-        return jsonify({"success": False, "error": "camera not found"}), 404
-    return jsonify({"success": True, "camera_id": cam_id})
+        return jsonify({"success": True, "camera_id": cam_id, "revoked": True, "was_running": False})
+    return jsonify({"success": True, "camera_id": cam_id, "revoked": True, "was_running": True})
+
+
+@app.route('/api/camera_tokens')
+def list_camera_tokens():
+    """Enrolled devices, for operators: when each was enrolled and whether it is revoked."""
+    return jsonify(camera_tokens.inventory())
 
 def main():
     parser = argparse.ArgumentParser(description="Central Digital Twin Control Room Dashboard Server")

@@ -514,11 +514,14 @@ class MultiCameraManager:
 
     def remove_camera(self, camera_id: str) -> bool:
         with self.lock:
-            if camera_id in self.workers:
-                self.workers[camera_id].stop()
-                del self.workers[camera_id]
-                return True
-        return False
+            worker = self.workers.pop(camera_id, None)
+            if worker is None:
+                return False
+            worker.stop()
+        # Wait outside the lock so the capture is released before the id can be reused.
+        if worker.is_alive():
+            worker.join(timeout=5)
+        return True
 
     def get_global_analytics(self) -> Dict[str, Any]:
         max_risk = 0.0

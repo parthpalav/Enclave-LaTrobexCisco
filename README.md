@@ -729,10 +729,11 @@ HTTP: `POST /relay/auth/login`, `POST /relay/auth/logout`, `GET /relay/auth/sess
 | GET | `/` | Control-room web page |
 | GET | `/phone`, `/connect_camera` | Browser camera nodes |
 | GET | `/video_feed/<camera_id>` | Annotated MJPEG stream for one camera (404 for unknown ids) |
-| POST | `/api/enroll` | `{camera_id}`: issue an upload token for that camera. Behind the operator login. |
+| POST | `/api/enroll` | `{camera_id}`: issue (or rotate) an upload token for that camera. Behind the operator login. Saved before it takes effect; a `CAMERA_TOKENS` seed never overrides a rotation or revocation. |
 | POST | `/api/stream_upload` | Push one JPEG frame, at most 2 MB and 4096×4096 (`multipart`: `frame`, `camera_id`, `device_name`; header `X-Camera-Token`) |
 | POST | `/api/add_camera` | `{camera_id, name, source}`: open a webcam index, RTSP or HTTP source on the server |
-| POST | `/api/remove_camera` | `{camera_id}`: stop a camera and free its slot |
+| POST | `/api/remove_camera` | `{camera_id}`: stop a camera, free its slot and revoke its upload token. It stays refused until enrolled again. |
+| GET | `/api/camera_tokens` | Enrolled devices: when each was enrolled, whether it is revoked or seeded from `CAMERA_TOKENS` |
 | POST | `/api/heartbeat` | `{camera_id}` with `X-Camera-Token`: keep-alive (404 for a camera that never uploaded) |
 | GET | `/api/analytics` | Global headcount, max risk, 30/60/120 s forecasts, per-camera health, digital-twin avatars, alerts |
 | GET | `/api/alarm_event` | `STAMPEDE_A` as plain text when a stampede alert is active, otherwise `204 No Content` |

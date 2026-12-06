@@ -119,6 +119,7 @@
         localStorage.setItem('crowdflow_laptop_id', cameraId);
 
         async function startCamera() {
+            CameraUpload.allowReenroll(cameraId);
             try {
                 mediaStream = await navigator.mediaDevices.getUserMedia({
                     video: {
