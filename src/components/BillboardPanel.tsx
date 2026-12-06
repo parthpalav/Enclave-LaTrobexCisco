@@ -1,12 +1,11 @@
+import { publicUrl } from '../services/relay';
 import React, { useState } from 'react';
 import { Monitor, Copy, Check, ExternalLink } from 'lucide-react';
 
 export const BillboardPanel: React.FC = () => {
   const [copied, setCopied] = useState<boolean>(false);
 
-  const hostname = typeof window !== 'undefined' && window.location.hostname ? window.location.hostname : 'localhost';
-  const port = typeof window !== 'undefined' && window.location.port ? window.location.port : '5173';
-  const billboardUrl = `http://${hostname}:${port}/billboard`;
+  const billboardUrl = publicUrl('/billboard');
 
   const handleCopy = () => {
     if (navigator.clipboard) {
