@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import time
 
 from fastapi import APIRouter, Depends, HTTPException, Query, WebSocket, WebSocketDisconnect, status
 from fastapi.responses import StreamingResponse
@@ -115,11 +116,22 @@ async def stream_live(websocket: WebSocket) -> None:
 
     logger.info("WebSocket client connected for camera '%s'", camera_id)
     last_ts = None
+    last_sent = 0.0
     try:
         while True:
             payload = pipeline.latest_analytics()
             status_info = pipeline.snapshot_status()
-            if payload and payload.get("timestamp") != last_ts:
+            now = time.monotonic()
+            if not (payload and payload.get("timestamp") != last_ts):
+                # No new frame: still tell the client what state the camera is in,
+                # so a stalled feed shows as stalled instead of a frozen picture.
+                if now - last_sent >= 1.0:
+                    await websocket.send_json({"type": "status", "status": status_info})
+                    last_sent = now
+                await asyncio.sleep(period)
+                continue
+            last_sent = now
+            if payload:
                 last_ts = payload.get("timestamp")
                 message = {
                     "type": "frame",

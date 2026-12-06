@@ -50,6 +50,13 @@ class CameraStatus(BaseModel):
     fps: float
     people_count: int
     last_frame_at: float | None = None
+    state: str = "starting"
+    source_kind: str = "device"
+    model: str | None = None
+    last_capture_at: float | None = None
+    last_processed_at: float | None = None
+    last_error: str | None = None
+    persisted: bool | None = None
 
 
 # --------------------------------------------------------------------------- #
