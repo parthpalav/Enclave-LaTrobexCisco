@@ -76,6 +76,24 @@ function createRelay({ venue, auth, store, crowd = null, logger = defaultLogger,
     res.json({ current: store.snapshot(), audit: store.recentAudit(100) });
   });
 
+  // Camera bridges or edge nodes can push counts here instead of being polled.
+  relay.post('/telemetry', (req, res) => {
+    if (!crowd) return res.status(404).json({ error: 'telemetry_not_enabled' });
+    if (!auth.checkTelemetryKey(req.headers['x-telemetry-key'])) return res.status(401).json({ error: 'unauthorized' });
+    const { count, capturedAt, cameraId } = req.body || {};
+    try {
+      const accepted = crowd.update({
+        count,
+        capturedAt: typeof capturedAt === 'string' ? Date.parse(capturedAt) : capturedAt,
+        source: { kind: 'camera', cameraId: typeof cameraId === 'string' ? cameraId.slice(0, 64) : null },
+      });
+      if (accepted) io.emit('crowd-state', crowd.current());
+      res.status(accepted ? 202 : 409).json({ accepted });
+    } catch (err) {
+      res.status(400).json({ error: err.message });
+    }
+  });
+
   relay.get('/health', (req, res) => {
     const snap = store.snapshot();
     res.json({
@@ -103,6 +121,12 @@ function createRelay({ venue, auth, store, crowd = null, logger = defaultLogger,
     transports: ['websocket', 'polling'],
   });
   initSocketHandler(io, { auth, store, venue, logger, crowd });
+
+  // Re-send crowd state on a timer so screens notice when a feed goes stale.
+  if (crowd) {
+    const timer = setInterval(() => io.emit('crowd-state', crowd.current()), 2000);
+    server.on('close', () => clearInterval(timer));
+  }
 
   return { app, server, io, requireOperator };
 }

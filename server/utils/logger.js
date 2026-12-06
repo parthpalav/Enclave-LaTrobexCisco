@@ -35,16 +35,6 @@ const logger = {
   alert: (tag, message = '') => {
     const time = new Date().toLocaleTimeString();
     console.log(`${colors.bgRed}${colors.white}${colors.bright} [${tag}] ${colors.reset} ${colors.red}${message}${colors.reset} ${colors.dim}(${time})${colors.reset}`);
-  },
-
-  metrics: (devices, count, status) => {
-    let statusColor = colors.green;
-    if (status === 'WARNING') statusColor = colors.yellow;
-    if (status === 'DANGER') statusColor = colors.red;
-
-    console.log(
-      `${colors.dim}[Telemetry]${colors.reset} Connected Devices: ${colors.bright}${devices}${colors.reset} | Crowd Count: ${colors.bright}${count}${colors.reset} | Status: ${statusColor}${colors.bright}${status}${colors.reset}`
-    );
   }
 };
 

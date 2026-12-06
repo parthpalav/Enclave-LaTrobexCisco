@@ -6,7 +6,8 @@ const { createRelay } = require('./app');
 const { createAuth } = require('./lib/auth');
 const { loadVenue } = require('./lib/venue');
 const { IncidentStore } = require('./lib/incidentStore');
-const { startCrowdSimulation } = require('./services/crowdSimulation');
+const { createCrowdState } = require('./lib/crowdState');
+const { startCameraPoll, startSimulation } = require('./services/crowdFeeds');
 
 const PORT = Number(process.env.PORT) || 5001;
 const HOST = process.env.HOST || '0.0.0.0';
@@ -28,12 +29,14 @@ const auth = createAuth({
   telemetryKey: process.env.TELEMETRY_KEY,
 });
 const store = new IncidentStore({ dir: process.env.DATA_DIR || path.join(__dirname, 'data'), venueId: venue.id });
+const crowd = createCrowdState({ venue });
 const corsOrigins = process.env.CORS_ORIGINS ? process.env.CORS_ORIGINS.split(',').map((s) => s.trim()) : null;
 
 const { server, io } = createRelay({
   venue,
   auth,
   store,
+  crowd,
   logger,
   corsOrigins,
   staticDir: process.env.STATIC_DIR || null,
@@ -41,7 +44,16 @@ const { server, io } = createRelay({
 
 server.listen(PORT, HOST, () => {
   logger.success('Relay started', `${venue.name} (${venue.id}) on http://${HOST}:${PORT}`);
-  startCrowdSimulation(io);
+  if (process.env.CROWDVISION_URL) {
+    const cameraId = process.env.CROWD_CAMERA_ID || venue.telemetry.cameraId;
+    startCameraPoll({ baseUrl: process.env.CROWDVISION_URL, cameraId, crowd, logger });
+    logger.info('Crowd feed', `Polling CrowdVision camera ${cameraId}`);
+  } else if (process.env.SIMULATE_CROWD === '1') {
+    startSimulation({ crowd, venue });
+    logger.warn('Crowd feed', 'SIMULATE_CROWD=1: showing random demo numbers labelled as simulated');
+  } else {
+    logger.warn('Crowd feed', 'No CROWDVISION_URL set. Crowd level shows as unavailable until a camera reports.');
+  }
 });
 
 server.on('error', (err) => {
