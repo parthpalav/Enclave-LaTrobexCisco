@@ -218,6 +218,12 @@ class Settings(BaseSettings):
         "the swap is abandoned.",
     )
 
+    require_database: bool = Field(
+        default=False,
+        description="Answer 503 on /health until the database, schema and saved cameras are "
+        "ready. Set in deployments; leave off for laptop demos.",
+    )
+
     # ------------------------------------------------------------------ #
     # Logging
     # ------------------------------------------------------------------ #

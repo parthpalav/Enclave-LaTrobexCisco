@@ -44,6 +44,7 @@ services:
       ENVIRONMENT: production
       YOLO_DEVICE: ${YOLO_DEVICE:-cpu}
       CORS_ORIGINS: https://${SITE_ADDRESS:-localhost}
+      REQUIRE_DATABASE: "true"
     volumes:
       - ../data:/app/data:ro   # recorded clips the API may open
     depends_on:

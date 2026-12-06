@@ -82,6 +82,7 @@ class AnalyticsOut(BaseModel):
     crowded_zones: list[dict] = []
     movement_index: float = 0.0
     fps: float = 0.0
+    source_kind: str | None = None
 
 
 class AlertOut(BaseModel):
@@ -118,3 +119,5 @@ class HealthOut(BaseModel):
     uptime_seconds: float
     storage_ok: bool = True
     storage_write_failures: int = 0
+    cameras_restored: bool = True
+    pending_camera_changes: int = 0
