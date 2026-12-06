@@ -129,6 +129,15 @@ async def stream_live(websocket: WebSocket) -> None:
     last_sent = 0.0
     try:
         while True:
+            # Follow the camera id, not one pipeline: after a replacement the viewer moves to the new one,
+            # and after removal it is told so instead of watching a stopped worker.
+            current = manager.get_optional(camera_id)
+            if current is None:
+                await websocket.send_json({"type": "closed", "reason": "camera_removed"})
+                await websocket.close(code=4404)
+                return
+            if current is not pipeline:
+                pipeline, last_ts = current, None
             payload = pipeline.latest_analytics()
             status_info = pipeline.snapshot_status()
             now = time.monotonic()

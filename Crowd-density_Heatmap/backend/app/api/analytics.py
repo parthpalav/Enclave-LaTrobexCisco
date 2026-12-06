@@ -6,7 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 
 from app.database.schemas import AlertOut, AnalyticsOut
 from app.services.camera_service import CameraManager, get_camera_manager
-from app.services.storage_service import StorageService, get_storage_service
+from app.services.storage_service import StorageService, StorageUnavailable, get_storage_service
 
 router = APIRouter(prefix="/analytics", tags=["analytics"])
 
@@ -52,7 +52,10 @@ async def analytics_history(
     """Return historical analytics for a camera over the last N minutes."""
     if not storage.db_enabled:
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "Analytics storage is unavailable")
-    rows = await storage.analytics_history(camera_id, minutes=minutes, limit=limit)
+    try:
+        rows = await storage.analytics_history(camera_id, minutes=minutes, limit=limit)
+    except StorageUnavailable as exc:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "Analytics storage is unavailable") from exc
     return [AnalyticsOut.model_validate(r) for r in rows]
 
 
@@ -65,5 +68,8 @@ async def list_alerts(
     """Return recent crowd alerts, optionally filtered by camera."""
     if not storage.db_enabled:
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "Analytics storage is unavailable")
-    rows = await storage.list_alerts(camera_id=camera_id, limit=limit)
+    try:
+        rows = await storage.list_alerts(camera_id=camera_id, limit=limit)
+    except StorageUnavailable as exc:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "Analytics storage is unavailable") from exc
     return [AlertOut.model_validate(r) for r in rows]

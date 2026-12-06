@@ -116,3 +116,5 @@ class HealthOut(BaseModel):
     device: str
     cameras_active: int
     uptime_seconds: float
+    storage_ok: bool = True
+    storage_write_failures: int = 0

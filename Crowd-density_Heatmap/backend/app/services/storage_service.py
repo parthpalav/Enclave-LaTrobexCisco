@@ -17,7 +17,7 @@ import json
 import time
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from app.core.config import Settings, get_settings
 from app.core.logger import get_logger
@@ -30,6 +30,10 @@ logger = get_logger(__name__)
 DB_RETRY_SECONDS = 30.0
 
 
+class StorageUnavailable(Exception):
+    """The database was reachable a moment ago but this read failed."""
+
+
 class StorageService:
     """Async persistence for analytics, alerts and the latest-analytics cache."""
 
@@ -40,6 +44,7 @@ class StorageService:
         # we stop hammering a DB that isn't there (and stop flooding the logs).
         self._db_ok = True
         self._db_warned = False
+        self.write_failures = 0  # analytics rows that could not be written (reported by /health)
 
     # ------------------------------------------------------------------ #
     # Availability helpers
@@ -156,12 +161,13 @@ class StorageService:
     # ------------------------------------------------------------------ #
     # Analytics
     # ------------------------------------------------------------------ #
-    async def save_analytics(self, payload: dict) -> None:
+    async def save_analytics(self, payload: dict) -> bool:
+        """Store one sample. True only when the database row was written."""
         # Always refresh the (optional) Redis cache, even without a database.
         await self._cache_latest(payload)
 
         if not self._db_available():
-            return
+            return False
         try:
             record = models.FrameAnalytics(
                 camera_id=payload["camera_id"],
@@ -178,8 +184,11 @@ class StorageService:
             async with SessionLocal() as session:
                 session.add(record)
                 await session.commit()
+            return True
         except Exception as exc:  # noqa: BLE001
+            self.write_failures += 1
             self._note_db_error(exc)
+            return False
 
     async def _cache_latest(self, payload: dict) -> None:
         if self._redis is None:
@@ -231,39 +240,59 @@ class StorageService:
                 return list(rows)
         except Exception as exc:  # noqa: BLE001
             self._note_db_error(exc)
-            return []
+            raise StorageUnavailable(str(exc)) from exc
 
     # ------------------------------------------------------------------ #
     # Alerts
     # ------------------------------------------------------------------ #
+    # Alerts use the people count. max_density is normalised per frame for the
+    # picture, so it says nothing absolute about how crowded the scene is.
     def exceeds_alert_threshold(self, payload: dict) -> bool:
-        return payload.get("people_count", 0) >= self.settings.alert_people_threshold or (
-            payload.get("max_density", 0.0) >= self.settings.alert_density_threshold
-        )
+        return payload.get("people_count", 0) >= self.settings.alert_people_threshold
 
     def below_rearm_threshold(self, payload: dict) -> bool:
-        return payload.get("people_count", 0) < 0.8 * self.settings.alert_people_threshold and (
-            payload.get("max_density", 0.0) < 0.8 * self.settings.alert_density_threshold
-        )
+        return payload.get("people_count", 0) < 0.8 * self.settings.alert_people_threshold
+
+    async def open_alert_cameras(self) -> set[str]:
+        """Cameras whose last alert episode has not cleared, so a restart does not alert again."""
+        if not self._db_available():
+            return set()
+        try:
+            async with SessionLocal() as session:
+                rows = await session.scalars(
+                    select(models.Alert.camera_id).where(models.Alert.cleared_at.is_(None)).distinct()
+                )
+                return set(rows)
+        except Exception as exc:  # noqa: BLE001
+            self._note_db_error(exc)
+            return set()
+
+    async def close_alert_episode(self, camera_id: str) -> bool:
+        """Mark a camera's open alerts cleared. True when that is recorded."""
+        if not self._db_available():
+            return False
+        try:
+            async with SessionLocal() as session:
+                await session.execute(
+                    update(models.Alert)
+                    .where(models.Alert.camera_id == camera_id, models.Alert.cleared_at.is_(None))
+                    .values(cleared_at=datetime.now(UTC))
+                )
+                await session.commit()
+            return True
+        except Exception as exc:  # noqa: BLE001
+            self._note_db_error(exc)
+            return False
 
     async def maybe_raise_alert(self, payload: dict) -> models.Alert | None:
         if not self._db_available():
             return None
         people = payload.get("people_count", 0)
         max_density = payload.get("max_density", 0.0)
-        reasons = []
-        if people >= self.settings.alert_people_threshold:
-            reasons.append(f"{people} people (≥{self.settings.alert_people_threshold})")
-        if max_density >= self.settings.alert_density_threshold:
-            reasons.append(
-                f"density {max_density:.2f} (≥{self.settings.alert_density_threshold})"
-            )
-        if not reasons:
+        if people < self.settings.alert_people_threshold:
             return None
-
-        level = "critical" if max_density >= 0.9 or people >= (
-            self.settings.alert_people_threshold * 1.5
-        ) else "warning"
+        reasons = [f"{people} people (≥{self.settings.alert_people_threshold})"]
+        level = "critical" if people >= self.settings.alert_people_threshold * 1.5 else "warning"
 
         try:
             alert = models.Alert(
@@ -302,7 +331,7 @@ class StorageService:
                 return list(rows)
         except Exception as exc:  # noqa: BLE001
             self._note_db_error(exc)
-            return []
+            raise StorageUnavailable(str(exc)) from exc
 
 
 # --------------------------------------------------------------------------- #
@@ -322,7 +351,8 @@ async def persistence_loop(
     period = max(0.5, settings.analytics_persist_interval / max(1, settings.target_fps))
     logger.info("Persistence loop started (every %.2fs)", period)
     last_saved: dict[str, float] = {}
-    in_alert: dict[str, bool] = {}
+    # Open episodes come from the database, so a restart does not alert again for the same one.
+    in_alert: dict[str, bool] = {cam: True for cam in await storage.open_alert_cameras()}
 
     while not stop_event.is_set():
         try:
@@ -334,10 +364,12 @@ async def persistence_loop(
                 # A frozen feed republishes the same sample; store each sample once.
                 if last_saved.get(cam) == payload.get("timestamp"):
                     continue
-                last_saved[cam] = payload.get("timestamp")
                 status = pipeline.snapshot_status()
                 payload = {**payload, "fps": status.get("fps", 0.0)}
-                await storage.save_analytics(payload)
+                # Mark the sample done only once it is written, so a failed write is retried.
+                if not await storage.save_analytics(payload):
+                    continue
+                last_saved[cam] = payload.get("timestamp")
                 # One alert per episode: raise on entering, re-arm only once the
                 # scene drops below 80% of the thresholds (hysteresis).
                 over = storage.exceeds_alert_threshold(payload)
@@ -345,7 +377,8 @@ async def persistence_loop(
                     if await storage.maybe_raise_alert(payload) is not None:
                         in_alert[cam] = True
                 elif in_alert.get(cam) and storage.below_rearm_threshold(payload):
-                    in_alert[cam] = False
+                    if await storage.close_alert_episode(cam):
+                        in_alert[cam] = False
         except Exception:  # noqa: BLE001
             logger.exception("Persistence loop iteration failed")
 

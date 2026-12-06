@@ -52,7 +52,11 @@ async def lifespan(app: FastAPI):
         if not cam.enabled:
             continue
         try:
-            manager.add(cam.camera_id, validate_source(cam.source, manager.settings))
+            manager.add(
+                cam.camera_id,
+                validate_source(cam.source, manager.settings),
+                crowd_thresholds=cam.crowd_thresholds,
+            )
             logger.info("Restored camera '%s'", cam.camera_id)
         except Exception as exc:  # noqa: BLE001 - one bad camera must not block startup
             logger.warning("Could not restore camera '%s': %s", cam.camera_id, exc)

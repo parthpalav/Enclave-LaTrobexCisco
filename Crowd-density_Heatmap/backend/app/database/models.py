@@ -38,6 +38,8 @@ class Camera(Base):
     latitude: Mapped[float | None] = mapped_column(Float, nullable=True)
     longitude: Mapped[float | None] = mapped_column(Float, nullable=True)
     enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    # {"moderate": int|None, "crowded": int|None, "overcrowded": int|None}; None uses server defaults.
+    crowd_thresholds: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
 
     analytics: Mapped[list[FrameAnalytics]] = relationship(
@@ -97,6 +99,9 @@ class Alert(Base):
     timestamp: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utcnow, index=True
     )
+    # Set when the scene drops back below the re-arm level. An alert without it is an open episode,
+    # which survives a restart so the same episode is not alerted twice.
+    cleared_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     level: Mapped[str] = mapped_column(String(16), default="warning")
     kind: Mapped[str] = mapped_column(String(32), default="crowd")
     message: Mapped[str] = mapped_column(Text)

@@ -313,6 +313,17 @@ class CameraPipeline:
         with self._lock:
             return dict(self._latest) if self._latest else None
 
+    def set_thresholds(self, crowd_thresholds: dict | None) -> None:
+        """Change crowd-level thresholds in place, without reopening the source."""
+        ct = crowd_thresholds or {}
+        s = self.settings
+        self.crowd_moderate = ct.get("moderate") or s.crowd_moderate_threshold
+        self.crowd_crowded = ct.get("crowded") or s.crowd_crowded_threshold
+        self.crowd_overcrowded = ct.get("overcrowded") or s.crowd_overcrowded_threshold
+        self.analytics.moderate_threshold = self.crowd_moderate
+        self.analytics.crowded_threshold = self.crowd_crowded
+        self.analytics.overcrowded_threshold = self.crowd_overcrowded
+
     def current_analytics(self) -> dict | None:
         """Latest analytics, labelled with camera state, source kind and whether it is current."""
         latest = self.latest_analytics()

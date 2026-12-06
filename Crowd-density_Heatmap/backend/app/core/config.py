@@ -214,8 +214,13 @@ class Settings(BaseSettings):
     alert_people_threshold: int = Field(
         default=6, description="People count that triggers a crowd alert."
     )
-    alert_density_threshold: float = Field(
-        default=0.75, ge=0.0, le=1.0, description="Max density that triggers an alert."
+    # Alerts use the people count only. max_density is scaled per frame for
+    # display, so a handful of people can reach 1.0 and it cannot be a threshold.
+
+    replace_ready_seconds: float = Field(
+        default=20.0,
+        gt=0,
+        description="How long a replacement camera has to deliver a processed frame before the swap is abandoned.",
     )
 
     # ------------------------------------------------------------------ #
