@@ -41,6 +41,14 @@ export const api = {
       `/analytics/history?camera_id=${encodeURIComponent(camera_id)}&minutes=${minutes}`
     ),
 
+  updateLocation: (body: {
+    camera_id: string;
+    latitude: number;
+    longitude: number;
+    accuracy_m: number;
+    captured_at: number;
+  }) => request<{ status: string }>("/location/update", { method: "POST", body: JSON.stringify(body) }),
+
   mjpegUrl: (camera_id: string, kind: "overlay" | "raw" = "overlay") =>
     `${PREFIX}/stream/mjpeg?camera_id=${encodeURIComponent(camera_id)}&kind=${kind}`,
 };

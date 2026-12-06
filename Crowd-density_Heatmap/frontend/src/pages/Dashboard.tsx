@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { AddCameraPayload, CameraStatus } from "../types";
 import { api } from "../services/api";
 import { useLiveStream } from "../hooks/useLiveStream";
@@ -9,6 +9,8 @@ import AnalyticsPanel from "../components/AnalyticsPanel";
 export default function Dashboard() {
   const [cameras, setCameras] = useState<CameraStatus[]>([]);
   const [selected, setSelected] = useState<string | null>(null);
+  const selectedRef = useRef<string | null>(null);
+  selectedRef.current = selected;
   const [apiOnline, setApiOnline] = useState(false);
   const [geo, setGeo] = useState<{
     lat?: number;
@@ -59,15 +61,16 @@ export default function Dashboard() {
         const lon = position.coords.longitude;
         const accuracy = position.coords.accuracy;
         setGeo({ lat, lon, accuracy, status: "ok" });
+        // The fix belongs to the selected camera only, and goes to the same API this page uses.
+        const cameraId = selectedRef.current;
+        if (!cameraId) return;
         try {
-          await fetch("http://localhost:8000/api/v1/location/update", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              latitude: lat,
-              longitude: lon,
-              location: `GPS (${lat.toFixed(5)}, ${lon.toFixed(5)})`,
-            }),
+          await api.updateLocation({
+            camera_id: cameraId,
+            latitude: lat,
+            longitude: lon,
+            accuracy_m: accuracy,
+            captured_at: position.timestamp / 1000,
           });
         } catch {
           // Ignore API offline during location sync
