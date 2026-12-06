@@ -1,5 +1,6 @@
 const { HAZARDS, buildMessage, publicVenue } = require('../lib/venue');
 const { MODES, CommandError } = require('../lib/incidentStore');
+const { publicCrowd } = require('../lib/crowdState');
 
 const CLIENT_TYPES = ['attendee', 'billboard'];
 const SOURCES = ['manual', 'seismos-drill'];
@@ -86,6 +87,14 @@ function initSocketHandler(io, { auth, store, venue, logger, crowd, liveEnabled 
     return modes.map((m) => snap[m]).filter(Boolean);
   }
 
+  /** Operators and drill screens see every reading; the public live channel sees only live camera data. */
+  function emitCrowd() {
+    if (!crowd) return;
+    const state = crowd.current();
+    io.to('operators').to('audience:drill').emit('crowd-state', state);
+    io.to('audience:live').emit('crowd-state', publicCrowd(state));
+  }
+
   /** Runs a store command and turns its outcome into an acknowledgement. Nothing is broadcast unless it committed. */
   function run(action, fn) {
     try {
@@ -105,7 +114,7 @@ function initSocketHandler(io, { auth, store, venue, logger, crowd, liveEnabled 
 
     socket.emit('session', { role, clientType, audience, venue: publicVenue(venue, { liveEnabled }) });
     socket.emit('incident-snapshot', visibleIncidents(socket));
-    if (crowd) socket.emit('crowd-state', crowd.current());
+    if (crowd) socket.emit('crowd-state', role === 'display' && audience === 'live' ? publicCrowd(crowd.current()) : crowd.current());
     if (role === 'operator') {
       for (const incident of visibleIncidents(socket)) socket.emit('incident-receipts', receiptSummary(incident));
     }
@@ -176,6 +185,8 @@ function initSocketHandler(io, { auth, store, venue, logger, crowd, liveEnabled 
       rosterUpdate();
     });
   });
+
+  return { emitCrowd };
 }
 
 module.exports = { initSocketHandler };

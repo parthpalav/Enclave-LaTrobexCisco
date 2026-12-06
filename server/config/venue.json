@@ -4,7 +4,11 @@
   "isExample": true,
   "capacity": 400,
   "thresholds": { "warning": 0.6, "danger": 0.85 },
-  "telemetry": { "cameraId": "cam-1", "staleAfterSeconds": 10 },
+  "telemetry": {
+    "cameraId": "cam-1",
+    "staleAfterSeconds": 10,
+    "coverage": { "scope": "zone", "name": "Agora entrance", "capacity": 60 }
+  },
   "helpContact": { "label": "Venue security", "phone": "000" },
   "assemblyPoints": [
     {

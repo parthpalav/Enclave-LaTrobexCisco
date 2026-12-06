@@ -13,6 +13,10 @@ function loadVenue(file) {
       problems.push(`assembly point ${point.id || point.name} needs numeric latitude and longitude`);
     }
   }
+  const coverage = (venue.telemetry || {}).coverage;
+  if (coverage && (!['venue', 'zone'].includes(coverage.scope) || (coverage.capacity != null && !(coverage.capacity > 0)))) {
+    problems.push('telemetry.coverage needs scope "venue" or "zone" and, if given, a positive capacity');
+  }
   if (problems.length) throw new Error(`Invalid venue config ${file}: ${problems.join('; ')}`);
   venue.assemblyPoints = venue.assemblyPoints || [];
   venue.thresholds = { warning: 0.6, danger: 0.85, ...venue.thresholds };
