@@ -33,7 +33,7 @@ export const heatmapApi = {
     }),
 
   removeCamera: (camera_id: string) =>
-    request<{ status: string }>("/camera/remove", {
+    request<{ status: string; persisted: boolean; warning?: string }>("/camera/remove", {
       method: "POST",
       body: JSON.stringify({ camera_id }),
     }),
