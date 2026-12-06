@@ -530,7 +530,7 @@ docker compose -f deploy/compose.yaml --env-file deploy/.env up -d --build
 | `/api/*` | CrowdVision heatmap engine | Basic auth (`CAMERA_ADMIN_USER` / password) |
 | `/control-room/*` | Flask control room, including `/control-room/phone` | Basic auth |
 
-Set `SITE_ADDRESS` to a public domain for a real certificate, or keep `localhost` (Caddy's local certificate; other devices will warn). Incidents, the database and certificates live in Docker volumes. A camera node outside Docker connects with `python src/camera_node.py --server https://operator:<password>@<site>/control-room`. The images are CPU builds; set `YOLO_DEVICE` and swap in a CUDA torch for GPU hosts.
+Deploy, readiness checks, backup and restore, camera and credential rotation, drill records and rollback are in the [operations runbook](docs/OPERATIONS.md). Set `SITE_ADDRESS` to a public domain for a real certificate, or keep `localhost` (Caddy's local certificate; other devices will warn). Incidents, the database and certificates live in Docker volumes. A camera node outside Docker connects with `python src/camera_node.py --server https://operator:<password>@<site>/control-room`. The images are CPU builds; set `YOLO_DEVICE` and swap in a CUDA torch for GPU hosts.
 
 ---
 
@@ -788,8 +788,8 @@ python -m pytest -q tests
 # Heatmap engine
 cd Crowd-density_Heatmap/backend && python -m pytest -q && cd ../..
 
-# Relay
-cd server && npm test && cd ..
+# Relay (and its fan-out load test: N screens on loopback, prints p50/p95)
+cd server && npm test && npm run loadtest -- --displays 1000 && cd ..
 
 # Web app type-check and lint
 npx tsc -b && npm run lint
@@ -828,9 +828,10 @@ This is a pilot-stage prototype. Read these before relying on it.
 - **Drills by default.** Live alerts need `LIVE_ALERTS=enabled` and a venue file you have checked. The bundled venue file is an example.
 - **One crowd camera feeds the relay.** The attendee crowd level covers only the area in `telemetry.coverage`, not the whole venue. Counts are not calibrated against ground truth yet; treat them as a guide.
 - **Receipt counts live in memory.** Incidents and the audit log survive a relay restart; who received what does not.
-- **Not load tested.** The relay has not been tested with hundreds of screens at once.
+- **Load tested on loopback only.** With 1000 drill screens on one machine, every screen's "rendered" receipt reaches the operator within 151 ms (p95). Venue Wi-Fi and mobile networks are not measured yet; see [`docs/OPERATIONS.md`](docs/OPERATIONS.md#9-measured-load-loopback).
 - **Two places manage cameras.** The heatmap engine (port 8000) and the control room (port 5002) each have their own cameras and counts. The relay reads only the heatmap engine. The standalone frontend in `Crowd-density_Heatmap/frontend` is a developer tool and not part of the pilot.
-- **Placeholders:** billboard adverts are sample content; Make Call, Send SMS and Flood detection do nothing yet.
+- **Channels:** only the dashboard, open attendee pages and enrolled billboards are in pilot scope. Make Call, Send SMS, push, PA and Flood detection are out of scope and do nothing ([scope table](docs/OPERATIONS.md#1-what-a-pilot-covers)). Billboard adverts are sample content.
+- **Cross-camera merge and forecasts are evaluation only**, and are labelled so on every screen.
 - **SEISMOS is a simulation** and only starts drills.
 - Hospital lookup and reverse geocoding call public OpenStreetMap services (Overpass, Nominatim) and need internet access.
 
