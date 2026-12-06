@@ -6,6 +6,8 @@ export interface UseHospitalNavigationReturn {
   statusText: string | null;
   hospitalName: string | null;
   errorMessage: string | null;
+  /** Set when the browser blocked the new tab, so the screen can offer a plain link instead. */
+  fallbackUrl: string | null;
   navigateToNearestHospital: () => Promise<void>;
   clearError: () => void;
 }
@@ -15,6 +17,7 @@ export function useHospitalNavigation(): UseHospitalNavigationReturn {
   const [statusText, setStatusText] = useState<string | null>(null);
   const [hospitalName, setHospitalName] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [fallbackUrl, setFallbackUrl] = useState<string | null>(null);
 
   const clearError = useCallback(() => {
     setErrorMessage(null);
@@ -26,11 +29,15 @@ export function useHospitalNavigation(): UseHospitalNavigationReturn {
     if (tab) tab.opener = null;
     const go = (url: string) => {
       if (tab && !tab.closed) tab.location.href = url;
-      else setErrorMessage('Your browser blocked the map. Allow pop-ups or search maps for "hospital".');
+      else {
+        setErrorMessage('Your browser blocked the map tab.');
+        setFallbackUrl(url);
+      }
     };
 
     setIsLoading(true);
     setErrorMessage(null);
+    setFallbackUrl(null);
     setHospitalName(null);
 
     try {
@@ -67,6 +74,7 @@ export function useHospitalNavigation(): UseHospitalNavigationReturn {
     statusText,
     hospitalName,
     errorMessage,
+    fallbackUrl,
     navigateToNearestHospital,
     clearError,
   };

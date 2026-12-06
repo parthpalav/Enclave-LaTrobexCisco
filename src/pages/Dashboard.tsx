@@ -25,6 +25,8 @@ const ERROR_TEXT: Record<string, string> = {
   forbidden: 'This session is not allowed to do that. Sign in again.',
   simulator_must_be_drill: 'The simulator can only start drills.',
   not_found: 'That alert no longer exists.',
+  live_disabled: 'Live alerts are off on this relay. Run a drill, or enable live alerts with an approved venue file.',
+  session_expired: 'Your session has ended. Sign in again.',
   request_id_reused: 'That retry did not match the original command. Start the action again.',
   nothing_to_replace: 'The alert you meant to replace has already ended. Raise the new alert again.',
 };
@@ -165,7 +167,12 @@ const OperatorConsole: React.FC<OperatorConsoleProps> = ({ token, onSignOut }) =
     <div className="h-screen w-screen bg-slate-950 text-slate-100 flex flex-col overflow-hidden font-sans select-none">
       <Toast toasts={toasts} onDismiss={(id) => setToasts((prev) => prev.filter((t) => t.id !== id))} />
 
-      <ConfirmationModal isOpen={isModalOpen} onCancel={() => setIsModalOpen(false)} onConfirm={handleConfirm} />
+      <ConfirmationModal
+        isOpen={isModalOpen}
+        onCancel={() => setIsModalOpen(false)}
+        onConfirm={(hazard, mode) => handleConfirm(hazard, mode)}
+        liveEnabled={Boolean(venue?.liveEnabled)}
+      />
       <DisasterDetectionModal
         isOpen={isDisasterMenuOpen}
         onClose={() => setIsDisasterMenuOpen(false)}

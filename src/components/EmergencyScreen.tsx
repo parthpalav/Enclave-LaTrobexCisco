@@ -1,4 +1,4 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { AlertOctagon, Flame, Navigation, Cross, Loader2, AlertCircle, Activity } from 'lucide-react';
 import type { Incident } from '../hooks/useSocket';
 import { useHospitalNavigation } from '../hooks/useHospitalNavigation';
@@ -14,8 +14,11 @@ export const EmergencyScreen: React.FC<EmergencyScreenProps> = ({ incident, onRe
     isLoading,
     statusText,
     errorMessage,
+    fallbackUrl,
     navigateToNearestHospital,
   } = useHospitalNavigation();
+  // During an earthquake people must stay put; routes appear only once they say the shaking has stopped.
+  const [shakingStopped, setShakingStopped] = useState(false);
 
   useEffect(() => {
     onRendered?.(incident);
@@ -74,6 +77,9 @@ export const EmergencyScreen: React.FC<EmergencyScreenProps> = ({ incident, onRe
     ? `https://www.google.com/maps/dir/?api=1&destination=${point.latitude},${point.longitude}`
     : null;
   const formattedTime = new Date(incident.raisedAt).toLocaleTimeString();
+  const showRoutes = !isEarthquake || shakingStopped;
+  // A drill must never ring real venue security or send people to hospital.
+  const showHelpActions = !isDrill;
   const bannerTitle = `${isDrill ? 'DRILL · ' : ''}${message.title}`;
   const headline = message.headline;
   const bodyCopy = message.body;
@@ -145,7 +151,16 @@ export const EmergencyScreen: React.FC<EmergencyScreenProps> = ({ incident, onRe
             <h3 className="text-sm font-bold tracking-wide">Safe Evacuation & Medical Help</h3>
           </div>
 
-          {mapsUrl && (
+          {isEarthquake && !shakingStopped && (
+            <button
+              onClick={() => setShakingStopped(true)}
+              className="w-full py-3 px-4 bg-amber-200 hover:bg-amber-100 text-slate-900 font-extrabold text-sm rounded-2xl border border-amber-400"
+            >
+              The shaking has stopped: show the way out
+            </button>
+          )}
+
+          {showRoutes && mapsUrl && (
             <a
               href={mapsUrl}
               target="_blank"
@@ -156,7 +171,7 @@ export const EmergencyScreen: React.FC<EmergencyScreenProps> = ({ incident, onRe
               <span>Directions to {point?.name}</span>
             </a>
           )}
-          {message.helpContact && (
+          {showHelpActions && message.helpContact && (
             <a
               href={`tel:${message.helpContact.phone}`}
               className="w-full py-3 px-4 bg-red-900 hover:bg-red-800 text-white font-bold text-sm rounded-2xl border border-red-400 flex items-center justify-center"
@@ -166,6 +181,7 @@ export const EmergencyScreen: React.FC<EmergencyScreenProps> = ({ incident, onRe
           )}
 
           {/* Find Medical Help Button (Automated Hospital Locator) */}
+          {showHelpActions && showRoutes && (
           <button
             onClick={navigateToNearestHospital}
             disabled={isLoading}
@@ -181,6 +197,7 @@ export const EmergencyScreen: React.FC<EmergencyScreenProps> = ({ incident, onRe
             )}
             <span>{isLoading ? (statusText || 'Locating nearest hospital...') : 'Find Medical Help'}</span>
           </button>
+          )}
 
           {/* Real-time Status / Error Messages */}
           {statusText && !errorMessage && (
@@ -194,6 +211,16 @@ export const EmergencyScreen: React.FC<EmergencyScreenProps> = ({ incident, onRe
               <AlertCircle className="w-3.5 h-3.5 text-red-300 shrink-0" />
               <span>{errorMessage}</span>
             </div>
+          )}
+          {fallbackUrl && (
+            <a
+              href={fallbackUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="w-full py-2 px-4 bg-white text-slate-900 font-bold text-sm rounded-2xl text-center underline"
+            >
+              Open the map
+            </a>
           )}
         </div>
       </main>
