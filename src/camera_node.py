@@ -32,13 +32,9 @@ import threading
 import sys
 import warnings
 
-# Suppress SSL warnings from self-signed server certificate (expected on LAN)
-try:
-    import urllib3
-    urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
-except ImportError:
-    pass
-warnings.filterwarnings('ignore', message='Unverified HTTPS request')
+# Certificates are verified by default. --insecure turns that off for a LAN test
+# with a self-signed certificate; never use it on a shared network.
+VERIFY_TLS = True
 
 # ──────────────────────────────────────────────
 # Helpers
@@ -96,7 +92,7 @@ class FrameSender(threading.Thread):
                         files={"frame": ("frame.jpg", frame_bytes, "image/jpeg")},
                         data={"camera_id": self.cam_id},
                         timeout=5.0,
-                        verify=False
+                        verify=VERIFY_TLS
                     )
                     self._consecutive_errors = 0
                 except Exception:
@@ -171,7 +167,14 @@ def main():
                         help="Custom camera ID (default: hostname-based)")
     parser.add_argument("--flip",    action="store_true",
                         help="Flip frame horizontally (mirror mode)")
+    parser.add_argument("--insecure", action="store_true",
+                        help="Skip TLS certificate checks (self-signed LAN testing only)")
     args = parser.parse_args()
+    global VERIFY_TLS
+    if args.insecure:
+        VERIFY_TLS = False
+        warnings.filterwarnings('ignore', message='Unverified HTTPS request')
+        print("[WARN] TLS certificate verification is OFF (--insecure).")
 
     cam_id = args.id or get_default_node_id()
     server_url = args.server.rstrip("/") + "/api/stream_upload"
@@ -186,7 +189,7 @@ def main():
 
     # Verify server reachable
     try:
-        r = requests.get(args.server.rstrip("/") + "/api/analytics", timeout=5, verify=False)
+        r = requests.get(args.server.rstrip("/") + "/api/analytics", timeout=5, verify=VERIFY_TLS)
         print(f"[CameraNode] ✓ Server reachable ({r.status_code})")
     except Exception as e:
         print(f"[CameraNode] ✗ Cannot reach server: {e}")
