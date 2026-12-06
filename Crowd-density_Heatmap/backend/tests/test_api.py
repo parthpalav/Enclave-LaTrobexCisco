@@ -23,7 +23,9 @@ async def test_health(client):
         resp = await client.get(f"{prefix}/health")
     assert resp.status_code == 200
     body = resp.json()
-    assert body["status"] == "ok"
+    # The test client skips startup, so storage has not been reconciled: degraded, but still 200
+    # because REQUIRE_DATABASE is off by default.
+    assert body["status"] == "degraded" and body["cameras_restored"] is False
     assert "device" in body
     assert body["cameras_active"] >= 0
 

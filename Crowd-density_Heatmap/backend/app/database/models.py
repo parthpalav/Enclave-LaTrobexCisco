@@ -68,6 +68,8 @@ class FrameAnalytics(Base):
     crowded_zones: Mapped[dict] = mapped_column(JSON, default=list)
     movement_index: Mapped[float] = mapped_column(Float, default=0.0)
     fps: Mapped[float] = mapped_column(Float, default=0.0)
+    # device, network or file, so history never mixes recordings with live coverage unmarked.
+    source_kind: Mapped[str | None] = mapped_column(String(16), nullable=True)
 
     camera: Mapped[Camera] = relationship(back_populates="analytics")
 

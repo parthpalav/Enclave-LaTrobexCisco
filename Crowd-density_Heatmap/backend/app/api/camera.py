@@ -14,6 +14,7 @@ from app.services.camera_service import (
     CameraManager,
     CameraNotFound,
     InvalidSource,
+    Superseded,
     get_camera_manager,
     validate_source,
 )
@@ -53,7 +54,10 @@ async def add_camera(
     - Same id and same source: thresholds change in place, the source is not reopened.
     - Same id, new source: the replacement must deliver a processed frame within
       ``replace_ready_seconds`` before it takes over; otherwise the current feed is kept.
-    - ``persisted`` says whether the configuration will survive a restart.
+    - A newer add, replace or remove for the same camera wins over this one if it arrives while
+      this one waits; this request then gets 409 and changes nothing.
+    - ``persisted`` says whether the configuration is saved. If not, it is saved once the
+      database returns.
     """
     try:
         source = validate_source(payload.source, manager.settings)
@@ -65,53 +69,73 @@ async def add_camera(
         "crowded": payload.crowd_crowded_threshold,
         "overcrowded": payload.crowd_overcrowded_threshold,
     }
+    record = {
+        "camera_id": payload.camera_id,
+        "name": payload.name,
+        "source": source,
+        "location": payload.location,
+        "latitude": payload.latitude,
+        "longitude": payload.longitude,
+        "enabled": payload.enabled,
+        "crowd_thresholds": crowd_thresholds,
+    }
+    cam_id = payload.camera_id
+    generation = manager.begin(cam_id)
+    lock = manager.lifecycle_lock(cam_id)
     snapshot = None
-    existing = manager.get_optional(payload.camera_id)
-    if payload.enabled and existing is not None and existing.source == source:
-        existing.set_thresholds(crowd_thresholds)
-        snapshot = existing.snapshot_status()
-    elif payload.enabled:
+    existing = manager.get_optional(cam_id)
+
+    if payload.enabled and (existing is None or existing.source != source):
         try:
-            pipeline = manager.stage(payload.camera_id, source, crowd_thresholds)
+            pipeline = manager.stage(cam_id, source, crowd_thresholds)
         except CameraLimitReached as exc:
             raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
         except Exception as exc:  # noqa: BLE001 - model or capture setup failure
-            logger.exception("Could not start camera '%s'", payload.camera_id)
+            logger.exception("Could not start camera '%s'", cam_id)
             raise HTTPException(
                 status.HTTP_503_SERVICE_UNAVAILABLE, f"Camera could not start: {exc}"
             ) from exc
-        if existing is not None:
-            timeout = manager.settings.replace_ready_seconds
-            if not await wait_until_streaming(pipeline, timeout):
-                state = pipeline.snapshot_status()["state"]
+        published = False
+        try:  # the staged pipeline is discarded on every path that does not publish it
+            if existing is not None:
+                timeout = manager.settings.replace_ready_seconds
+                if not await wait_until_streaming(pipeline, timeout):
+                    state = pipeline.snapshot_status()["state"]
+                    raise HTTPException(
+                        status.HTTP_503_SERVICE_UNAVAILABLE,
+                        f"The new source did not deliver a processed frame within {timeout:.0f}s "
+                        f"({state}). The current feed was kept.",
+                    )
+            async with lock:
+                try:
+                    manager.commit(cam_id, pipeline, generation)
+                except Superseded as exc:
+                    raise HTTPException(
+                        status.HTTP_409_CONFLICT,
+                        "A newer change to this camera arrived first. Nothing was changed.",
+                    ) from exc
+                published = True
+                persisted = await storage.upsert_camera(record)
+        finally:
+            if not published:
                 manager.discard(pipeline)
-                raise HTTPException(
-                    status.HTTP_503_SERVICE_UNAVAILABLE,
-                    f"The new source did not deliver a processed frame within {timeout:.0f}s "
-                    f"({state}). "
-                    "The current feed was kept.",
-                )
-        manager.commit(payload.camera_id, pipeline)
         snapshot = pipeline.snapshot_status()
-    elif existing is not None:
-        manager.remove(payload.camera_id)
+    else:
+        async with lock:
+            if manager.generation(cam_id) != generation:
+                raise HTTPException(
+                    status.HTTP_409_CONFLICT,
+                    "A newer change to this camera arrived first. Nothing was changed.",
+                )
+            if payload.enabled:  # same source: thresholds change in place
+                existing.set_thresholds(crowd_thresholds)
+                snapshot = existing.snapshot_status()
+            elif existing is not None:
+                manager.remove(cam_id)
+            persisted = await storage.upsert_camera(record)
 
-    persisted = await storage.upsert_camera(
-        {
-            "camera_id": payload.camera_id,
-            "name": payload.name,
-            "source": source,
-            "location": payload.location,
-            "latitude": payload.latitude,
-            "longitude": payload.longitude,
-            "enabled": payload.enabled,
-            "crowd_thresholds": crowd_thresholds,
-        }
-    )
     if not persisted:
-        logger.warning(
-            "Camera '%s' runs now but its configuration was not saved", payload.camera_id
-        )
+        logger.warning("Camera '%s' changed now but its configuration is not saved yet", cam_id)
     if snapshot is None:
         snapshot = {
             "camera_id": payload.camera_id,
@@ -133,20 +157,25 @@ async def remove_camera(
 ) -> dict:
     """Mark a camera disabled, then stop it. Its analytics and alert history are kept.
 
-    The durable change goes first, so a camera is never stopped now only to come back after a
-    restart without anyone being told: ``persisted: false`` says it will.
+    Removing takes a new generation at once, so a replacement still waiting to start can not
+    bring the camera back. ``persisted: false`` means the database is down; the removal is kept
+    in memory and saved when it returns.
     """
-    persisted = await storage.set_camera_enabled(payload.camera_id, False)
-    try:
-        manager.remove(payload.camera_id)
-    except CameraNotFound as exc:
-        if not persisted:
-            raise HTTPException(status.HTTP_404_NOT_FOUND, "Camera not found") from exc
-    await storage.drop_cached_latest(payload.camera_id)
-    result = {"status": "removed", "camera_id": payload.camera_id, "persisted": persisted}
+    cam_id = payload.camera_id
+    manager.begin(cam_id)
+    async with manager.lifecycle_lock(cam_id):
+        persisted = await storage.set_camera_enabled(cam_id, False)
+        try:
+            manager.remove(cam_id)
+        except CameraNotFound as exc:
+            if not persisted and not storage.has_pending(cam_id):
+                raise HTTPException(status.HTTP_404_NOT_FOUND, "Camera not found") from exc
+    await storage.drop_cached_latest(cam_id)
+    result = {"status": "removed", "camera_id": cam_id, "persisted": persisted}
     if not persisted:
         result["warning"] = (
-            "Stopped now, but the database did not record it; the camera returns after a restart."
+            "Stopped now. The database is unavailable; the removal is saved when it returns. "
+            "Until then a full restart would bring the camera back."
         )
     return result
 

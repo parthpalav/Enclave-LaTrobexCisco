@@ -17,12 +17,21 @@ seconds (analytics payloads) or ISO-8601 (DB-backed history).
 {
   "status": "ok",
   "version": "1.0.0",
-  "environment": "development",
-  "device": "cuda:0",
-  "cameras_active": 2,
-  "uptime_seconds": 1284.3
+  "environment": "production",
+  "device": "cpu",
+  "cameras_active": 1,
+  "uptime_seconds": 1284.3,
+  "storage_ok": true,
+  "storage_write_failures": 0,
+  "cameras_restored": true,
+  "pending_camera_changes": 0
 }
 ```
+
+`status` is `degraded` while the database is unreachable, the schema is not applied, saved
+cameras have not been restored yet, or camera changes are waiting to be saved. The engine keeps
+retrying every 10 s and restores saved cameras on its own once the database returns. With
+`REQUIRE_DATABASE=true` (set in `deploy/compose.yaml`) a degraded engine answers `503`.
 
 ---
 
@@ -30,39 +39,33 @@ seconds (analytics payloads) or ISO-8601 (DB-backed history).
 
 ### `POST /camera/add`
 
-Register a camera and start its real-time pipeline.
-
-**Body**
+Register, update or replace a camera.
 
 ```json
 {
   "camera_id": "cam-01",
   "name": "Main Gate",
-  "source": "rtsp://user:pass@192.168.1.10:554/stream1",
+  "source": "rtsp://192.168.1.10:554/stream1",
   "location": "North Entrance",
-  "latitude": 19.0760,
-  "longitude": 72.8777,
-  "enabled": true
+  "enabled": true,
+  "crowd_overcrowded_threshold": 40
 }
 ```
 
-`source` accepts an RTSP/HTTP URL, a local video file path, or a webcam index
-(`"0"`).
+`source` is a webcam index (`"0"`), an `rtsp`/`rtsps`/`http`/`https`/`rtmp` URL, or a file
+inside an approved media folder (`MEDIA_ROOTS`).
 
-**201 Response** — `CameraStatus`
+- Same id, same source: thresholds change in place.
+- Same id, new source: the new source must deliver a processed frame within
+  `REPLACE_READY_SECONDS` (default 20) or the current feed is kept (`503`).
+- `enabled: false` saves the camera without running it.
+- Each request takes a new generation for that camera. If a newer add or remove arrives
+  while this one waits, this one gets `409` and changes nothing; the staged source is stopped.
 
-```json
-{
-  "camera_id": "cam-01",
-  "running": true,
-  "connected": false,
-  "fps": 0.0,
-  "people_count": 0,
-  "last_frame_at": null
-}
-```
-
-`409` if the configured `MAX_CAMERAS` limit is reached.
+**201** → `CameraStatus` with `state`, `source_kind` and `persisted`. `persisted: false` means
+the database did not record it yet; it is saved automatically when the database returns.
+`409` when `MAX_CAMERAS` is reached (a replacement waiting to start counts), `422` for a
+source outside the policy.
 
 ### `POST /camera/remove`
 
@@ -70,42 +73,45 @@ Register a camera and start its real-time pipeline.
 { "camera_id": "cam-01" }
 ```
 
-**200** → `{ "status": "removed", "camera_id": "cam-01" }` · `404` if unknown.
+**200** → `{ "status": "removed", "camera_id": "cam-01", "persisted": true }`. The camera is
+marked disabled and stopped; its history is kept. A removal always wins over a replacement
+that started earlier. `404` if unknown.
 
-### `GET /camera/list`
+### `GET /camera/list?include_disabled=false`
 
-Returns `CameraStatus[]` for all active pipelines.
+`CameraStatus[]` for running cameras, plus saved but stopped ones when `include_disabled=true`.
 
 ---
 
 ## Analytics
 
-### `GET /analytics/current?camera_id=cam-01`
+### `GET /analytics/current?camera_id=cam-01&fresh=false`
 
-Latest live analytics (in-memory, falls back to Redis cache).
+Latest analytics for one camera, with what kind of source produced it and whether it is current.
 
 ```json
 {
   "camera_id": "cam-01",
   "timestamp": 1721650000.42,
+  "captured_at": 1721650000.31,
   "people_count": 37,
-  "density_score": 61.4,
-  "average_density": 0.083,
-  "max_density": 0.74,
-  "crowded_zones": [
-    { "x": 640.0, "y": 380.0, "radius": 55.2, "intensity": 0.81 }
-  ],
-  "movement_index": 3.2,
-  "fps": 24.6
+  "crowd_level": "crowded",
+  "state": "streaming",
+  "source_kind": "network",
+  "stale": false
 }
 ```
 
-`404` if no analytics exist yet for the camera.
+`state` is one of `starting`, `streaming`, `capture_lost`, `inference_failed`,
+`source_unavailable`, `stopped` or `not_running`. `source_kind` is `device`, `network` or
+`file` (a recording). `fresh=true` answers `409` unless the reading is current, and `404` for a
+camera that is not running. `404` if no analytics exist yet.
 
 ### `GET /analytics/history?camera_id=cam-01&minutes=30&limit=500`
 
 Historical analytics (most recent first) from PostgreSQL. Returns
-`AnalyticsOut[]` with ISO-8601 `timestamp`.
+`AnalyticsOut[]` with ISO-8601 `timestamp` and `source_kind`, so recordings are marked.
+`503` when the database read fails.
 
 ### `GET /analytics/alerts?camera_id=cam-01&limit=100`
 

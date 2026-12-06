@@ -45,6 +45,12 @@ class StorageService:
         self._db_ok = True
         self._db_warned = False
         self.write_failures = 0  # analytics rows that could not be written (reported by /health)
+        self._redis_warned = False
+        # Camera changes the database has not recorded yet: camera id -> record to upsert,
+        # or False to disable. Saved by reconcile() once the database answers.
+        self.pending: dict[str, dict | bool] = {}
+        self.schema_ready = False
+        self.cameras_restored = False
 
     # ------------------------------------------------------------------ #
     # Availability helpers
@@ -54,10 +60,10 @@ class StorageService:
         self._db_failed_at = time.monotonic()
         if not self._db_warned:
             logger.warning(
-                "Database unavailable (%s). Analytics persistence is DISABLED for "
-                "this session; the live heatmap keeps working. Start PostgreSQL "
-                "(or use the SQLite default) and restart to enable storage.",
+                "Database unavailable (%s). Analytics are not being saved; the live "
+                "heatmap keeps working and storage retries every %.0fs.",
                 exc,
+                DB_RETRY_SECONDS,
             )
             self._db_warned = True
 
@@ -83,9 +89,20 @@ class StorageService:
             )
             await self._redis.ping()
             logger.info("Connected to Redis at %s", self.settings.redis_url)
+            self._redis_warned = False
         except Exception as exc:  # noqa: BLE001 - Redis is optional
-            logger.warning("Redis unavailable (%s); continuing without cache", exc)
+            if not self._redis_warned:
+                logger.warning("Redis unavailable (%s); continuing without cache", exc)
+                self._redis_warned = True
             self._redis = None
+
+    @property
+    def ready(self) -> bool:
+        """Database reachable, schema applied, saved cameras restored and no unsaved changes."""
+        return self.db_enabled and self.schema_ready and self.cameras_restored and not self.pending
+
+    def has_pending(self, camera_id: str) -> bool:
+        return camera_id in self.pending
 
     async def close(self) -> None:
         if self._redis is not None:
@@ -95,6 +112,8 @@ class StorageService:
     # Camera metadata
     # ------------------------------------------------------------------ #
     async def upsert_camera(self, data: dict) -> bool:
+        """Save a camera's configuration. If the database is down it is kept and saved later."""
+        self.pending[data["camera_id"]] = dict(data)
         if not self._db_available():
             return False
         try:
@@ -110,13 +129,23 @@ class StorageService:
                 else:
                     session.add(models.Camera(**data))
                 await session.commit()
+            if self.pending.get(data["camera_id"]) == data:
+                del self.pending[data["camera_id"]]
             return True
         except Exception as exc:  # noqa: BLE001
             self._note_db_error(exc)
             return False
 
     async def set_camera_enabled(self, camera_id: str, enabled: bool) -> bool:
-        """Retire or re-enable a camera without touching its analytics and alert history."""
+        """Retire or re-enable a camera without touching its analytics and alert history.
+
+        A retirement the database could not record is kept and saved when it returns.
+        """
+        intent = self.pending.get(camera_id)
+        if isinstance(intent, dict):
+            self.pending[camera_id] = {**intent, "enabled": enabled}
+        elif not enabled:
+            self.pending[camera_id] = False
         if not self._db_available():
             return False
         try:
@@ -124,11 +153,13 @@ class StorageService:
                 cam = await session.scalar(
                     select(models.Camera).where(models.Camera.camera_id == camera_id)
                 )
-                if cam is None:
-                    return False
-                cam.enabled = enabled
-                await session.commit()
-            return True
+                if cam is not None:
+                    cam.enabled = enabled
+                    await session.commit()
+            if isinstance(self.pending.get(camera_id), dict):
+                return await self.upsert_camera(self.pending[camera_id])
+            self.pending.pop(camera_id, None)
+            return cam is not None
         except Exception as exc:  # noqa: BLE001
             self._note_db_error(exc)
             return False
@@ -147,8 +178,11 @@ class StorageService:
         except Exception as exc:  # noqa: BLE001
             self._note_db_error(exc)
 
-    async def list_cameras(self) -> list[models.Camera]:
+    async def list_cameras(self, strict: bool = False) -> list[models.Camera]:
+        """Saved cameras. With strict, a database failure raises instead of looking like none."""
         if not self._db_available():
+            if strict:
+                raise StorageUnavailable("database unavailable")
             return []
         try:
             async with SessionLocal() as session:
@@ -156,34 +190,55 @@ class StorageService:
                 return list(rows)
         except Exception as exc:  # noqa: BLE001
             self._note_db_error(exc)
+            if strict:
+                raise StorageUnavailable(str(exc)) from exc
             return []
 
     # ------------------------------------------------------------------ #
     # Analytics
     # ------------------------------------------------------------------ #
-    async def save_analytics(self, payload: dict) -> bool:
-        """Store one sample. True only when the database row was written."""
-        # Always refresh the (optional) Redis cache, even without a database.
+    async def cache_latest(self, payload: dict) -> None:
         await self._cache_latest(payload)
 
+    async def save_sample(self, payload: dict, transition: str | None = None) -> bool:
+        """Store one sample and its alert change ("open" or "close") in one transaction.
+
+        True only when both are written, so a failure retries the whole frame and the
+        history never holds a sample without the alert change it caused.
+        """
+        await self._cache_latest(payload)
         if not self._db_available():
             return False
+        cam = payload["camera_id"]
         try:
-            record = models.FrameAnalytics(
-                camera_id=payload["camera_id"],
-                timestamp=datetime.fromtimestamp(payload["timestamp"], tz=UTC),
-                people_count=payload["people_count"],
-                density_score=payload["density_score"],
-                average_density=payload["average_density"],
-                max_density=payload["max_density"],
-                crowd_level=payload.get("crowd_level", "low"),
-                crowded_zones=payload.get("crowded_zones", []),
-                movement_index=payload.get("movement_index", 0.0),
-                fps=payload.get("fps", 0.0),
-            )
             async with SessionLocal() as session:
-                session.add(record)
+                session.add(
+                    models.FrameAnalytics(
+                        camera_id=cam,
+                        timestamp=datetime.fromtimestamp(payload["timestamp"], tz=UTC),
+                        people_count=payload["people_count"],
+                        density_score=payload["density_score"],
+                        average_density=payload["average_density"],
+                        max_density=payload["max_density"],
+                        crowd_level=payload.get("crowd_level", "low"),
+                        crowded_zones=payload.get("crowded_zones", []),
+                        movement_index=payload.get("movement_index", 0.0),
+                        fps=payload.get("fps", 0.0),
+                        source_kind=payload.get("source_kind"),
+                    )
+                )
+                alert = self._alert_for(payload) if transition == "open" else None
+                if alert is not None:
+                    session.add(alert)
+                elif transition == "close":
+                    await session.execute(
+                        update(models.Alert)
+                        .where(models.Alert.camera_id == cam, models.Alert.cleared_at.is_(None))
+                        .values(cleared_at=datetime.now(UTC))
+                    )
                 await session.commit()
+            if alert is not None:
+                logger.info("Alert (%s) on camera '%s': %s", alert.level, cam, alert.message)
             return True
         except Exception as exc:  # noqa: BLE001
             self.write_failures += 1
@@ -253,10 +308,14 @@ class StorageService:
     def below_rearm_threshold(self, payload: dict) -> bool:
         return payload.get("people_count", 0) < 0.8 * self.settings.alert_people_threshold
 
-    async def open_alert_cameras(self) -> set[str]:
-        """Cameras whose last alert episode has not cleared, so a restart does not alert again."""
+    async def open_alert_cameras(self) -> set[str] | None:
+        """Cameras whose last alert episode has not cleared, or None if the database can't say.
+
+        None is not the same as no open episodes: treating an outage as "none open" would
+        alert again for an episode that is already recorded.
+        """
         if not self._db_available():
-            return set()
+            return None
         try:
             async with SessionLocal() as session:
                 rows = await session.scalars(
@@ -265,55 +324,19 @@ class StorageService:
                 return set(rows)
         except Exception as exc:  # noqa: BLE001
             self._note_db_error(exc)
-            return set()
-
-    async def close_alert_episode(self, camera_id: str) -> bool:
-        """Mark a camera's open alerts cleared. True when that is recorded."""
-        if not self._db_available():
-            return False
-        try:
-            async with SessionLocal() as session:
-                await session.execute(
-                    update(models.Alert)
-                    .where(models.Alert.camera_id == camera_id, models.Alert.cleared_at.is_(None))
-                    .values(cleared_at=datetime.now(UTC))
-                )
-                await session.commit()
-            return True
-        except Exception as exc:  # noqa: BLE001
-            self._note_db_error(exc)
-            return False
-
-    async def maybe_raise_alert(self, payload: dict) -> models.Alert | None:
-        if not self._db_available():
             return None
+
+    def _alert_for(self, payload: dict) -> models.Alert:
         people = payload.get("people_count", 0)
-        max_density = payload.get("max_density", 0.0)
-        if people < self.settings.alert_people_threshold:
-            return None
-        reasons = [f"{people} people (≥{self.settings.alert_people_threshold})"]
-        level = "critical" if people >= self.settings.alert_people_threshold * 1.5 else "warning"
-
-        try:
-            alert = models.Alert(
-                camera_id=payload["camera_id"],
-                level=level,
-                kind="crowd",
-                message="Crowd threshold exceeded: " + "; ".join(reasons),
-                people_count=people,
-                max_density=max_density,
-            )
-            async with SessionLocal() as session:
-                session.add(alert)
-                await session.commit()
-                await session.refresh(alert)
-            logger.info(
-                "Alert (%s) on camera '%s': %s", level, payload["camera_id"], alert.message
-            )
-            return alert
-        except Exception as exc:  # noqa: BLE001
-            self._note_db_error(exc)
-            return None
+        threshold = self.settings.alert_people_threshold
+        return models.Alert(
+            camera_id=payload["camera_id"],
+            level="critical" if people >= threshold * 1.5 else "warning",
+            kind="crowd",
+            message=f"Crowd threshold exceeded: {people} people (≥{threshold})",
+            people_count=people,
+            max_density=payload.get("max_density", 0.0),
+        )
 
     async def list_alerts(self, camera_id: str | None = None, limit: int = 100):
         if not self._db_available():
@@ -352,10 +375,13 @@ async def persistence_loop(
     logger.info("Persistence loop started (every %.2fs)", period)
     last_saved: dict[str, float] = {}
     # Open episodes come from the database, so a restart does not alert again for the same one.
-    in_alert: dict[str, bool] = {cam: True for cam in await storage.open_alert_cameras()}
+    # Until the database answers, samples only refresh the cache and stay queued for saving.
+    in_alert: set[str] | None = None
 
     while not stop_event.is_set():
         try:
+            if in_alert is None:
+                in_alert = await storage.open_alert_cameras()
             for pipeline in list(manager._pipelines.values()):  # noqa: SLF001
                 payload = pipeline.latest_analytics()
                 if not payload:
@@ -365,20 +391,29 @@ async def persistence_loop(
                 if last_saved.get(cam) == payload.get("timestamp"):
                     continue
                 status = pipeline.snapshot_status()
-                payload = {**payload, "fps": status.get("fps", 0.0)}
-                # Mark the sample done only once it is written, so a failed write is retried.
-                if not await storage.save_analytics(payload):
+                payload = {
+                    **payload,
+                    "fps": status.get("fps", 0.0),
+                    "source_kind": status.get("source_kind"),
+                }
+                if in_alert is None:
+                    await storage.cache_latest(payload)
+                    continue
+                # One alert per episode: open on entering, re-arm only once the scene drops
+                # below 80% of the threshold (hysteresis).
+                transition = None
+                if storage.exceeds_alert_threshold(payload) and cam not in in_alert:
+                    transition = "open"
+                elif cam in in_alert and storage.below_rearm_threshold(payload):
+                    transition = "close"
+                # The sample and its alert change commit together; a failure retries both.
+                if not await storage.save_sample(payload, transition):
                     continue
                 last_saved[cam] = payload.get("timestamp")
-                # One alert per episode: raise on entering, re-arm only once the
-                # scene drops below 80% of the thresholds (hysteresis).
-                over = storage.exceeds_alert_threshold(payload)
-                if over and not in_alert.get(cam):
-                    if await storage.maybe_raise_alert(payload) is not None:
-                        in_alert[cam] = True
-                elif in_alert.get(cam) and storage.below_rearm_threshold(payload):
-                    if await storage.close_alert_episode(cam):
-                        in_alert[cam] = False
+                if transition == "open":
+                    in_alert.add(cam)
+                elif transition == "close":
+                    in_alert.discard(cam)
         except Exception:  # noqa: BLE001
             logger.exception("Persistence loop iteration failed")
 
@@ -388,6 +423,76 @@ async def persistence_loop(
             pass
 
     logger.info("Persistence loop stopped")
+
+
+async def reconcile(manager: CameraManager, storage: StorageService) -> bool:
+    """Bring storage up and the running cameras in line with what was saved.
+
+    Safe to call repeatedly: applies the schema, saves camera changes made while the database
+    was down, and restores saved cameras once. Cameras an operator changed since this process
+    started are left alone. True when there is nothing left to do.
+    """
+    from app.database.session import init_db
+    from app.services.camera_service import validate_source
+
+    if storage._redis is None:  # noqa: SLF001
+        await storage.connect_redis()
+    if not storage.schema_ready:
+        try:
+            await init_db()
+        except Exception as exc:  # noqa: BLE001
+            storage._note_db_error(exc)  # noqa: SLF001
+            return False
+        storage.schema_ready = True
+        storage._db_ok = True  # noqa: SLF001
+        logger.info("Database initialised")
+
+    for cam_id in list(storage.pending):
+        async with manager.lifecycle_lock(cam_id):
+            intent = storage.pending.get(cam_id)
+            if isinstance(intent, dict):
+                await storage.upsert_camera(intent)
+            elif intent is False:
+                await storage.set_camera_enabled(cam_id, False)
+    if storage.pending:
+        return False
+
+    if not storage.cameras_restored:
+        try:
+            saved = await storage.list_cameras(strict=True)
+        except StorageUnavailable:
+            return False
+        for cam in saved:
+            if not cam.enabled:
+                continue
+            async with manager.lifecycle_lock(cam.camera_id):
+                if manager.touched(cam.camera_id) or manager.get_optional(cam.camera_id):
+                    continue
+                try:
+                    manager.add(
+                        cam.camera_id,
+                        validate_source(cam.source, manager.settings),
+                        crowd_thresholds=cam.crowd_thresholds,
+                    )
+                    logger.info("Restored camera '%s'", cam.camera_id)
+                except Exception as exc:  # noqa: BLE001 - one bad camera must not block the rest
+                    logger.warning("Could not restore camera '%s': %s", cam.camera_id, exc)
+        storage.cameras_restored = True
+    return True
+
+
+async def reconcile_loop(
+    manager: CameraManager, storage: StorageService, stop_event: asyncio.Event, period: float = 10.0
+) -> None:
+    while not stop_event.is_set():
+        try:
+            await reconcile(manager, storage)
+        except Exception:  # noqa: BLE001
+            logger.exception("Storage reconcile failed")
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=period)
+        except TimeoutError:
+            pass
 
 
 _storage: StorageService | None = None

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import time
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Response
 
 from app import __version__
 from app.core.config import Settings, get_settings
@@ -19,18 +19,27 @@ _START_TIME = time.time()
 
 @router.get("/health", response_model=HealthOut)
 async def health(
+    response: Response,
     settings: Settings = Depends(get_settings),
     manager: CameraManager = Depends(get_camera_manager),
     storage: StorageService = Depends(get_storage_service),
 ) -> HealthOut:
-    """Liveness/readiness probe with basic runtime facts."""
+    """Readiness probe. "degraded" while the database, schema or camera restore is not done.
+
+    With REQUIRE_DATABASE=true a degraded engine answers 503, so a deployment can wait on it.
+    """
+    ready = storage.ready
+    if not ready and settings.require_database:
+        response.status_code = 503
     return HealthOut(
-        status="ok",
+        status="ok" if ready else "degraded",
         version=__version__,
         environment=settings.environment,
         device=resolve_device(settings.yolo_device),
         cameras_active=manager.active_count,
         storage_ok=storage.db_enabled,
         storage_write_failures=storage.write_failures,
+        cameras_restored=storage.cameras_restored,
+        pending_camera_changes=len(storage.pending),
         uptime_seconds=round(time.time() - _START_TIME, 1),
     )
