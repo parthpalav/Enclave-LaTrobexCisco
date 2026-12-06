@@ -11,8 +11,10 @@ import logging
 import threading
 import time
 
-from fastapi import APIRouter, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field
+
+from app.services.camera_service import CameraManager, get_camera_manager
 
 logger = logging.getLogger(__name__)
 
@@ -44,8 +46,12 @@ def _prune(now: float) -> None:
 
 
 @router.post("/update", status_code=status.HTTP_200_OK)
-async def update_location(payload: LocationUpdate) -> dict:
-    """Store the latest fix for one camera. Older or future-dated fixes are refused."""
+async def update_location(
+    payload: LocationUpdate, manager: CameraManager = Depends(get_camera_manager)
+) -> dict:
+    """Store the latest fix for a running camera. Older or future-dated fixes are refused."""
+    if manager.get_optional(payload.camera_id) is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "No running camera with this id")
     now = time.time()
     captured_at = payload.captured_at if payload.captured_at is not None else now
     if captured_at > now + MAX_CLOCK_SKEW_SECONDS or now - captured_at > RETENTION_SECONDS:

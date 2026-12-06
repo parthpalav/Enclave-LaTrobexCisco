@@ -50,10 +50,74 @@ class IncidentStore {
     }
   }
 
+  /** Writes and fsyncs a temp file, renames it over the state file, then fsyncs the folder so the rename survives power loss. */
   _write(state) {
     const tmp = `${this.stateFile}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(state, null, 2));
+    const fd = fs.openSync(tmp, 'w');
+    try {
+      fs.writeSync(fd, JSON.stringify(state, null, 2));
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
     fs.renameSync(tmp, this.stateFile);
+    this._syncDir();
+  }
+
+  _syncDir() {
+    let fd;
+    try {
+      fd = fs.openSync(path.dirname(this.stateFile), 'r');
+      fs.fsyncSync(fd);
+    } catch {
+      // Some platforms (Windows) cannot fsync a directory; the file itself is already synced.
+    } finally {
+      if (fd !== undefined) fs.closeSync(fd);
+    }
+  }
+
+  /** Whether the data folder takes a synced write right now. Used by the readiness check. */
+  probeWritable() {
+    const probe = path.join(path.dirname(this.stateFile), '.write-probe');
+    try {
+      const fd = fs.openSync(probe, 'w');
+      try {
+        fs.writeSync(fd, String(Date.now()));
+        fs.fsyncSync(fd);
+      } finally {
+        fs.closeSync(fd);
+      }
+      fs.unlinkSync(probe);
+      return null;
+    } catch (err) {
+      return err.message;
+    }
+  }
+
+  /** Retries any audit entries still waiting, then reports how many remain and how old the oldest is. */
+  auditBacklog() {
+    this._flushOutbox();
+    const pending = this.state.outbox;
+    const oldestMs = pending.length ? this.now().getTime() - Date.parse(pending[0].at) : 0;
+    return { pending: pending.length, oldestSeconds: Math.round(oldestMs / 1000), error: this.auditError || null };
+  }
+
+  /** True when the audit log does not end mid-line (a crash during an append), so the next entry starts on its own line. */
+  _auditEndsCleanly() {
+    let fd;
+    try {
+      fd = fs.openSync(this.auditFile, 'r');
+      const { size } = fs.fstatSync(fd);
+      if (!size) return true;
+      const last = Buffer.alloc(1);
+      fs.readSync(fd, last, 0, 1, size - 1);
+      return last[0] === 10;
+    } catch (err) {
+      if (err.code === 'ENOENT') return true;
+      throw err;
+    } finally {
+      if (fd !== undefined) fs.closeSync(fd);
+    }
   }
 
   /**
@@ -86,7 +150,8 @@ class IncidentStore {
   _flushOutbox() {
     if (!this.state.outbox.length) return;
     try {
-      fs.appendFileSync(this.auditFile, this.state.outbox.map((e) => `${JSON.stringify(e)}\n`).join(''));
+      const lines = this.state.outbox.map((e) => `${JSON.stringify(e)}\n`).join('');
+      fs.appendFileSync(this.auditFile, this._auditEndsCleanly() ? lines : `\n${lines}`);
     } catch (err) {
       this.auditError = err.message; // kept in the outbox and retried on the next commit or restart
       return;
@@ -225,7 +290,12 @@ class IncidentStore {
     const seen = new Set();
     const entries = [];
     for (const line of lines) {
-      const entry = JSON.parse(line);
+      let entry;
+      try {
+        entry = JSON.parse(line);
+      } catch {
+        continue; // a line cut short by a crash mid-append; the full entry was re-sent from the outbox
+      }
       const key = `${entry.revision}:${entry.action}`;
       if (entry.revision != null && seen.has(key)) continue; // repeat from an outbox replayed after a crash
       seen.add(key);

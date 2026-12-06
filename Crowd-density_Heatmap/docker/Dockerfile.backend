@@ -29,6 +29,8 @@ RUN curl -fsSL -o yolov8s.pt https://github.com/ultralytics/assets/releases/down
     && echo "1f47a78bf100391c2a140b7ac73a1caae18c32779be7d310658112f7ac9aa78a  yolov8s.pt" | sha256sum -c -
 
 COPY backend/ ./
+# Fail the build if anything in the context replaced the verified weights.
+RUN echo "1f47a78bf100391c2a140b7ac73a1caae18c32779be7d310658112f7ac9aa78a  yolov8s.pt" | sha256sum -c -
 
 # Non-root user.
 RUN useradd -m appuser && chown -R appuser /app

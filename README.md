@@ -530,7 +530,7 @@ docker compose -f deploy/compose.yaml --env-file deploy/.env up -d --build
 | `/api/*` | CrowdVision heatmap engine | Basic auth (`CAMERA_ADMIN_USER` / password) |
 | `/control-room/*` | Flask control room, including `/control-room/phone` | Basic auth |
 
-Set `SITE_ADDRESS` to a public domain for a real certificate, or keep `localhost` (Caddy's local certificate; other devices will warn). Incidents, the database and certificates live in Docker volumes. A camera node outside Docker connects with `python src/camera_node.py --server https://operator:<password>@<site>/control-room`. The images are CPU builds; set `YOLO_DEVICE` and swap in a CUDA torch for GPU hosts.
+Deploy, readiness checks, backup and restore, camera and credential rotation, drill records and rollback are in the [operations runbook](docs/OPERATIONS.md). Set `SITE_ADDRESS` to a public domain for a real certificate, or keep `localhost` (Caddy's local certificate; other devices will warn). Incidents, the database and certificates live in Docker volumes. A camera node outside Docker connects with `python src/camera_node.py --server https://operator:<password>@<site>/control-room`. The images are CPU builds; set `YOLO_DEVICE` and swap in a CUDA torch for GPU hosts.
 
 ---
 
@@ -750,7 +750,7 @@ HTTP: `POST /relay/auth/login`, `POST /relay/auth/logout`, `GET /relay/auth/sess
 | GET | `/heatmap/latest` | Latest heatmap frame as base64 JPEG |
 | GET | `/stream/mjpeg?camera_id=&kind=overlay\|raw` | MJPEG stream |
 | WS | `/stream/live?camera_id=` | JSON frames; follows a replaced camera, closes with 4404 when it is removed |
-| POST/GET | `/location/update`, `/location/current?camera_id=` | Device GPS location for one camera, kept for an hour, for the CSV logger |
+| POST/GET | `/location/update`, `/location/current?camera_id=` | Device GPS location for one running camera (404 otherwise), kept for an hour, for the CSV logger |
 
 Replacing a camera starts the new source first and swaps only once it streams (`REPLACE_READY_SECONDS`, default 20). Full reference: [`Crowd-density_Heatmap/docs/API.md`](Crowd-density_Heatmap/docs/API.md).
 
@@ -758,10 +758,13 @@ Replacing a camera starts the new source first and swaps only once it streams (`
 
 ```bash
 source Crowd-density_Heatmap/backend/.venv/bin/activate
-python Crowd-density_Heatmap/ieee_csv_logger.py --interval 120 --output ieee_people_count.csv
+python Crowd-density_Heatmap/ieee_csv_logger.py --lat -37.72 --lon 145.05 --location "Main gate"
+python Crowd-density_Heatmap/ieee_csv_logger.py --location-source gps --camera-id phone_1
 ```
 
-The logger appends `Serial_Number, Date, Time, Timestamp, People_Count, Camera_ID, Location, Latitude, Longitude, Count_Status, Location_Source` every interval. When the engine is unreachable it writes an empty count with the reason in `Count_Status`, never a fake zero. Location comes from `--lat/--lon` or the camera's phone; there is no IP lookup. Options include `--camera-id`, `--location`, `--run-once`, and `--serial-port`/`--baudrate`. The output CSV is git-ignored.
+The logger appends `Serial_Number, Date, Time, Timestamp, People_Count, Camera_ID, Location, Latitude, Longitude, Count_Status, Location_Source, Captured_At` every interval (default 120 s). `Captured_At` is when the camera took the frame behind the count. When there is no current reading it writes an empty count with the reason in `Count_Status`, never a fake zero.
+
+Location comes from one source you pick, never a mix: `--location-source fixed` (default) needs a surveyed `--lat/--lon` (or `GEO_LATITUDE`/`GEO_LONGITUDE`); `--location-source gps` uses the camera's own recent phone fix and leaves the fields empty (`gps_unavailable`) when there is none. The location API only accepts fixes for cameras that are running. If CrowdVision sits behind the proxy's login, pass `--auth user:password` or set `CROWDVISION_AUTH`. Older CSV files are padded with the new columns on start. Other options: `--camera-id`, `--location`, `--run-once`, `--serial-port`/`--baudrate`. The output CSV is git-ignored.
 
 ### Standalone desktop pipeline
 
@@ -785,8 +788,8 @@ python -m pytest -q tests
 # Heatmap engine
 cd Crowd-density_Heatmap/backend && python -m pytest -q && cd ../..
 
-# Relay
-cd server && npm test && cd ..
+# Relay (and its fan-out load test: N screens on loopback, prints p50/p95)
+cd server && npm test && npm run loadtest -- --displays 1000 && cd ..
 
 # Web app type-check and lint
 npx tsc -b && npm run lint
@@ -825,9 +828,10 @@ This is a pilot-stage prototype. Read these before relying on it.
 - **Drills by default.** Live alerts need `LIVE_ALERTS=enabled` and a venue file you have checked. The bundled venue file is an example.
 - **One crowd camera feeds the relay.** The attendee crowd level covers only the area in `telemetry.coverage`, not the whole venue. Counts are not calibrated against ground truth yet; treat them as a guide.
 - **Receipt counts live in memory.** Incidents and the audit log survive a relay restart; who received what does not.
-- **Not load tested.** The relay has not been tested with hundreds of screens at once.
+- **Load tested on loopback only.** With 1000 drill screens on one machine, every screen's "rendered" receipt reaches the operator within 151 ms (p95). Venue Wi-Fi and mobile networks are not measured yet; see [`docs/OPERATIONS.md`](docs/OPERATIONS.md#9-measured-load-loopback).
 - **Two places manage cameras.** The heatmap engine (port 8000) and the control room (port 5002) each have their own cameras and counts. The relay reads only the heatmap engine. The standalone frontend in `Crowd-density_Heatmap/frontend` is a developer tool and not part of the pilot.
-- **Placeholders:** billboard adverts are sample content; Make Call, Send SMS and Flood detection do nothing yet.
+- **Channels:** only the dashboard, open attendee pages and enrolled billboards are in pilot scope. Make Call, Send SMS, push, PA and Flood detection are out of scope and do nothing ([scope table](docs/OPERATIONS.md#1-what-a-pilot-covers)). Billboard adverts are sample content.
+- **Cross-camera merge and forecasts are evaluation only**, and are labelled so on every screen.
 - **SEISMOS is a simulation** and only starts drills.
 - Hospital lookup and reverse geocoding call public OpenStreetMap services (Overpass, Nominatim) and need internet access.
 

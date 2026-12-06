@@ -121,10 +121,16 @@ function createRelay({ venue, auth, store, crowd = null, logger = defaultLogger,
     }
   });
 
+  // Readiness: 503 unless incident state can be saved and no audit entries are stuck.
   relay.get('/health', (req, res) => {
     const snap = store.snapshot();
-    res.json({
-      healthy: true,
+    const storageError = store.probeWritable();
+    const audit = store.auditBacklog();
+    const ready = !storageError && audit.pending === 0;
+    res.status(ready ? 200 : 503).json({
+      healthy: ready,
+      storage: storageError ? { ok: false, error: storageError } : { ok: true },
+      audit,
       venueId: venue.id,
       liveAlerts: liveEnabled ? 'enabled' : 'disabled',
       liveIncident: snap.live ? snap.live.state : 'none',

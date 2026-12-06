@@ -56,10 +56,23 @@ async def test_current_analytics_404_when_unknown(client):
 
 
 @pytest.mark.asyncio
-async def test_location_is_scoped_timestamped_and_validated(client):
+async def test_location_is_scoped_timestamped_and_validated():
     import time
 
+    from app.services.camera_service import get_camera_manager
+
+    class Running:
+        def get_optional(self, camera_id):
+            return object() if camera_id == "cam-1" else None
+
+    app = create_app()
+    app.dependency_overrides[get_camera_manager] = Running
+    client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test")
     now = time.time()
+    unknown = await client.post(
+        "/api/v1/location/update", json={"camera_id": "cam-9", "latitude": 1, "longitude": 1}
+    )
+    assert unknown.status_code == 404
     ok = await client.post(
         "/api/v1/location/update",
         json={"camera_id": "cam-1", "latitude": -37.72, "longitude": 145.05, "accuracy_m": 12, "captured_at": now},

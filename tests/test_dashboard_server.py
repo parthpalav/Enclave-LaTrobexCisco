@@ -336,6 +336,13 @@ def test_global_count_keeps_cameras_without_avatars():
     assert data["predicted_headcounts"]["120s"] == 5 + 3  # only camera b forecasts growth
 
 
+def test_people_counted_but_not_placed_as_avatars_stay_in_the_total():
+    partial = _contract(headcount=2)
+    partial["headcount"] = 5  # five detections, only two could be placed on the floor plan
+    data = _manager_with({"cam": FakeWorker(partial)}).get_global_analytics()
+    assert data["global_headcount"] == 5
+
+
 def test_a_removed_camera_stays_out_while_its_sender_keeps_going(client, tokens):
     import dashboard_server
 

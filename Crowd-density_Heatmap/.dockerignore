@@ -11,7 +11,14 @@ frontend/dist/
 docs/
 *.md
 **/.env
-*.mp4
-*.avi
-*.pt
+# Local weights, footage, exports and runtime data never enter an image; the image fetches
+# and verifies its own model.
+**/*.pt
+**/*.mp4
+**/*.avi
+**/*.mov
+**/*.csv
+**/*.db
+**/*.sqlite*
+backend/data/
 .DS_Store

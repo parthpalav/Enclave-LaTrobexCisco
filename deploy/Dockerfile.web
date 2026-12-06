@@ -20,5 +20,5 @@ RUN mkdir -p /data && chown node:node /data
 USER node
 VOLUME /data
 EXPOSE 5001
-HEALTHCHECK --interval=30s --timeout=5s CMD wget -qO- http://127.0.0.1:5001/health || exit 1
+HEALTHCHECK --interval=30s --timeout=5s CMD wget -qO- http://127.0.0.1:5001/relay/health || exit 1
 CMD ["node", "server.js"]
