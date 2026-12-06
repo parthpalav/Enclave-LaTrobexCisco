@@ -1,87 +1,75 @@
-# CrowdShield Central Server
+# CrowdShield relay
 
-The central control server for **CrowdShield**, built with Node.js, Express, and Socket.IO. It operates in-memory to manage real-time communication between the Admin Dashboard, attendee mobile/display clients, and future Python YOLO crowd detection streams.
+Node.js, Express and Socket.IO. The relay signs in operators, stores incidents, sends them to attendee phones and billboards, tracks delivery receipts and reports the crowd level from one CrowdVision camera.
 
----
-
-## 📁 Folder Structure
+## Layout
 
 ```
 server/
-├── package.json
-├── server.js                 # Express server entry point & Socket.IO server initialization
-├── socket/
-│   └── socketHandler.js      # Socket connection lifecycle, device counter, and SOS handler
-├── routes/
-│   └── health.js             # GET /health health check route
-├── services/
-│   └── crowdSimulation.js    # Crowd update engine & 3-second simulation timer
-├── utils/
-│   └── logger.js             # Formatted terminal logger
-└── README.md                 # Server documentation
+├── server.js               Entry point: reads env, loads the venue, starts the relay and the crowd feed
+├── app.js                  Express routes under /relay and the Socket.IO server
+├── socket/socketHandler.js Connections, audiences, incident commands and receipts
+├── lib/
+│   ├── auth.js             Signed operator tokens, named accounts, revocation, telemetry key
+│   ├── incidentStore.js    Incident state, written to disk before anyone sees it, plus the audit log
+│   ├── crowdState.js       Latest camera reading, freshness and what each audience may see
+│   └── venue.js            Venue file loader and the live-readiness check
+├── services/crowdFeeds.js  CrowdVision poller and the SIMULATE_CROWD demo feed
+├── config/venue.json       Example venue (marked isExample, so drills only)
+└── test/                   node:test suites, run with npm test
 ```
 
----
+## Run
 
-## 📦 Installation & Setup
-
-1. **Navigate to the server directory**:
-   ```bash
-   cd server
-   ```
-
-2. **Install dependencies**:
-   ```bash
-   npm install
-   ```
-
-3. **Start the server**:
-   - Production mode:
-     ```bash
-     npm start
-     ```
-   - Development mode (with auto-reload):
-     ```bash
-     npm run dev
-     ```
-
-The server listens on **`http://0.0.0.0:5001`**.
-
----
-
-## 📡 HTTP Endpoints
-
-- `GET /` -> Returns `{ "status": "CrowdShield Server Running" }`
-- `GET /health` -> Returns `{ "healthy": true }`
-
----
-
-## 🔌 Socket.IO Event Dictionary
-
-### Emitted Events (Server ➔ Clients)
-| Event | Type | Description | Payload Example |
-| :--- | :--- | :--- | :--- |
-| `device-count` | `number` | Total number of connected clients | `4` |
-| `devices-list` | `array` | List of connected device instances | `[{ "id": "...", "name": "Device 1" }]` |
-| `crowd-count` | `number` | Real-time detected or simulated crowd count | `56` |
-| `crowd-status` | `string` | Crowd safety status (`SAFE`, `WARNING`, `DANGER`) | `"WARNING"` |
-| `sos-alert` | `object` | Emergency alert broadcast triggered by Admin Dashboard | `{ "title": "Emergency", "message": "Overcrowding detected. Proceed calmly to the nearest exit.", "timestamp": "..." }` |
-| `clear-alert` | `void` | Signal to clear emergency alert and return attendee screens to normal state | `null` |
-
-### Listened Events (Dashboard ➔ Server)
-| Event | Description | Action Taken |
-| :--- | :--- | :--- |
-| `raise-sos` | Emergency broadcast trigger sent from Admin Dashboard | Logs `[Emergency Broadcast Initiated]` and broadcasts `sos-alert` to all connected clients. |
-| `clear-sos` | Clear emergency broadcast trigger sent from Admin Dashboard | Logs `[Clear Emergency Alert]` and broadcasts `clear-alert` to all connected clients. |
-
----
-
-## 🤖 Future YOLO Integration
-
-The crowd management engine is designed for seamless plug-and-play integration with a Python YOLO object detection pipeline.
-
-In `services/crowdSimulation.js`:
-```javascript
-updateCrowdCount(count, io)
+```bash
+npm install
+OPERATOR_PASSWORD='choose-one' CROWDSHIELD_SECRET='long-random-string' \
+CROWDVISION_URL=http://localhost:8000/api/v1 CROWD_CAMERA_ID=cam-1 npm start
+npm test
 ```
-When the Python YOLO script is deployed, invoke `updateCrowdCount(yoloCount, io)` directly upon receiving camera frame detections.
+
+| Variable | Purpose |
+| --- | --- |
+| `OPERATOR_PASSWORD` / `OPERATOR_ACCOUNTS` | Shared password, or named logins `name:password,name:password` |
+| `CROWDSHIELD_SECRET` | Signs session tokens; set it so sessions survive restarts |
+| `LIVE_ALERTS=enabled` | Allow live alerts. Without it the relay runs drills only. With it, the relay will not start unless the venue file passes `liveReadiness` (not an example, help contact, assembly point, a message per hazard). |
+| `VENUE_CONFIG` | Path to the venue file (default `config/venue.json`) |
+| `CROWDVISION_URL`, `CROWD_CAMERA_ID` | Poll one CrowdVision camera (URL includes `/api/v1`) |
+| `TELEMETRY_KEY` | Lets a camera service push readings to `POST /relay/telemetry` |
+| `SIMULATE_CROWD=1` | Random demo numbers, shown only to operators and drill screens |
+| `DATA_DIR` | Incident state and audit log (default `server/data`) |
+| `PORT`, `HOST`, `CORS_ORIGINS`, `STATIC_DIR`, `TRUST_PROXY` | Bind address, allowed origins, built dashboard to serve, proxy trust |
+
+## Incidents
+
+- One active incident per mode (`live`, `drill`). Live screens never see drills.
+- A change is applied to a copy, written to a temp file and renamed, then broadcast. If the write fails nothing changes.
+- Each raise carries a `requestId`. A retry with the same id returns the first result; reusing an id for a different command fails with `request_id_reused`.
+- Raising a different hazard while one is active needs `replaces: <active id>`, otherwise `active_incident_exists`.
+- Audit entries are written in the same commit and appended to `audit-<venue>.jsonl` afterwards.
+
+## Socket.IO
+
+Operators connect with `auth: { token }`; screens with `auth: { clientType, audience, deviceId }`.
+
+| Direction | Event | Payload |
+| --- | --- | --- |
+| operator → relay | `incident:raise` (ack) | `{ hazard, mode, source, requestId, replaces? }` |
+| operator → relay | `incident:clear` (ack) | `{ incidentId, requestId }` |
+| screen → relay | `incident:receipt` | `{ incidentId, revision, stage: "received" \| "rendered" }` |
+| relay → client | `session`, `incident-snapshot`, `incident`, `crowd-state` | venue, active incidents on connect, changes, crowd level |
+| relay → operators | `devices`, `incident-receipts`, `session-ended` | connected screens, receipt counts, token expired or revoked |
+
+## HTTP
+
+| Method | Path | Notes |
+| --- | --- | --- |
+| POST | `/relay/auth/login` | `{ password }` or `{ name, password }`; too many failures from one address get 429 |
+| POST | `/relay/auth/logout` | Revokes the token |
+| GET | `/relay/auth/session` | Checks a token |
+| GET | `/relay/venue` | Public venue info, including `liveEnabled` |
+| GET | `/relay/incidents` | Current incidents and recent audit (operators) |
+| POST | `/relay/telemetry` | `{ cameraId, count, capturedAt }` with `X-Telemetry-Key`; 409 if the reading is from another camera or too old |
+| GET | `/relay/health`, `/health` | Health checks |
+
+Receipt counts are kept in memory and reset on restart.
