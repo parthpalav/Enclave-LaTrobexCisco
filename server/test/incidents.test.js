@@ -18,7 +18,7 @@ test('a forged or foreign token is refused at connect', async (t) => {
   const relay = await startRelay();
   t.after(relay.close);
   await assert.rejects(relay.client({ token: 'abc.def' }), /unauthorized/);
-  await assert.rejects(relay.client({ token: auth.login('pw', 'x', 'other-venue') }), /wrong_venue/);
+  await assert.rejects(relay.client({ token: auth.login('pw', 'Tester', 'other-venue') }), /wrong_venue/);
 });
 
 test('operator raise is acknowledged, saved and reaches connected displays', async (t) => {
@@ -221,11 +221,11 @@ test('login issues an operator token and locks out repeated failures', async (t)
   const post = (body) =>
     fetch(`${relay.url}/relay/auth/login`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
 
-  const ok = await post({ password: 'pw', name: 'Sam' });
+  const ok = await post({ password: 'pw', name: 'Tester' });
   assert.equal(ok.status, 200);
   const { token } = await ok.json();
   const session = await fetch(`${relay.url}/relay/auth/session`, { headers: { Authorization: `Bearer ${token}` } });
-  assert.deepEqual((await session.json()).name, 'Sam');
+  assert.deepEqual((await session.json()).name, 'Tester');
 
   for (let i = 0; i < 5; i += 1) assert.equal((await post({ password: 'nope' })).status, 401);
   assert.equal((await post({ password: 'pw' })).status, 429);
@@ -235,7 +235,7 @@ test('login issues an operator token and locks out repeated failures', async (t)
 test('a signed-out or expired session cannot keep sending commands on an open socket', async (t) => {
   const relay = await startRelay();
   t.after(relay.close);
-  const token = auth.login('pw', 'Sam', relay.store.venueId);
+  const token = auth.login('pw', 'Tester', relay.store.venueId);
   const op = await relay.client({ token });
 
   const out = await fetch(`${relay.url}/relay/auth/logout`, { method: 'POST', headers: { Authorization: `Bearer ${token}` } });
@@ -317,4 +317,50 @@ test('request ids older than the retention window are refused, never treated as 
   assert.throws(() => store.raise({ hazard: 'FIRE', mode: 'drill', actor: 'A', message: msg, requestId: 'x' }), /invalid_request/);
   // The same id from a different operator is a different command.
   assert.throws(() => store.raise({ hazard: 'GENERAL', mode: 'drill', actor: 'B', message: msg, requestId: 'b', issuedAt: clock }), /request_id_reused/);
+});
+
+test('sign-out and account removal survive a restart; shared tokens stop once accounts exist', async (t) => {
+  const path = require('path');
+  const os = require('os');
+  const { createAuth, parseAccounts } = require('../lib/auth');
+
+  const relay = await startRelay();
+  t.after(relay.close);
+  const sharedToken = auth.issue({ role: 'operator', name: 'anyone', shared: true, venueId: relay.store.venueId });
+  await assert.rejects(relay.client({ token: sharedToken }), /unauthorized/);
+
+  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'auth-')), 'revoked.json');
+  const before = createAuth({ secret: 's', accounts: parseAccounts('Alice:one,Bob:two'), revocationFile: file });
+  const alice = before.login('one', 'Alice', 'v');
+  const bob = before.login('two', 'Bob', 'v');
+  before.revoke(alice);
+  // Restart with the same secret, and Bob removed from OPERATOR_ACCOUNTS.
+  const after = createAuth({ secret: 's', accounts: parseAccounts('Alice:one'), revocationFile: file });
+  assert.equal(after.verify(alice), null, 'a sign-out is still in force after a restart');
+  assert.equal(after.verify(bob), null, 'a removed account can not keep using its token');
+  assert.ok(after.verify(after.login('one', 'Alice', 'v')));
+});
+
+test('a shared-password operator can not raise a live alert', async (t) => {
+  const { createAuth } = require('../lib/auth');
+  const sharedAuth = createAuth({ secret: 's2', operatorPassword: 'pw' });
+  const relay = await startRelay({ authOverride: sharedAuth });
+  t.after(relay.close);
+  const op = await relay.client({ token: sharedAuth.login('pw', 'Sam', relay.store.venueId) });
+  assert.equal((await emitAck(op, 'incident:raise', { hazard: 'FIRE', mode: 'live', requestId: 'l' })).error, 'named_account_required');
+  assert.equal((await emitAck(op, 'incident:raise', { hazard: 'FIRE', mode: 'drill', requestId: 'd' })).ok, true);
+});
+
+test('an idle operator socket is dropped when its session expires', async (t) => {
+  const relay = await startRelay();
+  t.after(relay.close);
+  const token = auth.issue({ role: 'operator', name: 'Tester', shared: false, venueId: relay.store.venueId });
+  const claims = auth.verify(token);
+  // Re-sign a token that expires in 150 ms.
+  const crypto = require('crypto');
+  const body = Buffer.from(JSON.stringify({ ...claims, exp: Date.now() + 150 })).toString('base64url');
+  const sig = crypto.createHmac('sha256', 'test-secret').update(body).digest('base64url');
+  const op = await relay.client({ token: `${body}.${sig}` });
+  await waitFor(() => op.disconnected, 2000);
+  assert.ok(received(op, 'session-ended').length >= 1);
 });

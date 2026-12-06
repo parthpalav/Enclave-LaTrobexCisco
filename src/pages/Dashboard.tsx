@@ -25,6 +25,7 @@ const ERROR_TEXT: Record<string, string> = {
   forbidden: 'This session is not allowed to do that. Sign in again.',
   simulator_must_be_drill: 'The simulator can only start drills.',
   not_found: 'That alert no longer exists.',
+  named_account_required: 'Live alerts need a named operator account. The shared password can only run drills.',
   live_disabled: 'Live alerts are off on this relay. Run a drill, or enable live alerts with an approved venue file.',
   session_expired: 'Your session has ended. Sign in again.',
   request_id_reused: 'That retry did not match the original command. Start the action again.',
