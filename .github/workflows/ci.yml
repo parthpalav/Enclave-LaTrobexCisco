@@ -89,3 +89,20 @@ jobs:
           pip install -r requirements.txt pytest
       - run: scripts/fetch_models.sh
       - run: pytest -q tests
+
+  deploy:
+    name: Deploy config and web image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check compose file
+        run: |
+          printf "OPERATOR_PASSWORD=x\nCROWDSHIELD_SECRET=x\nPOSTGRES_PASSWORD=x\nCAMERA_ADMIN_HASH=x\n" > deploy/.env
+          docker compose -f deploy/compose.yaml --env-file deploy/.env config -q
+      - name: Check Caddyfile
+        run: |
+          HASH=$(docker run --rm caddy:2-alpine caddy hash-password --plaintext ci-only)
+          docker run --rm -e CAMERA_ADMIN_HASH="$HASH" -v "$PWD/deploy/Caddyfile:/etc/caddy/Caddyfile:ro" caddy:2-alpine caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+      - name: Build relay and dashboard image
+        run: docker build -f deploy/Dockerfile.web -t crowdshield-web .
+

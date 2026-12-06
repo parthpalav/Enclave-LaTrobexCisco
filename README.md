@@ -518,6 +518,24 @@ curl http://localhost:5002/api/analytics   # JSON with global_headcount, cameras
 
 To use phones and billboards on other devices, replace `localhost` with your laptop's LAN IP address (macOS: `ipconfig getifaddr en0`). Every device must be on the same network. The dashboard's QR code uses whatever address you opened the dashboard on, so open the dashboard via the LAN IP before attendees scan it.
 
+### Run it with Docker (one HTTPS origin)
+
+`deploy/compose.yaml` runs the whole stack behind Caddy, so every screen loads from one `https://` address and phones can use their cameras.
+
+```bash
+cp deploy/.env.example deploy/.env
+docker run --rm caddy:2-alpine caddy hash-password   # paste the result into CAMERA_ADMIN_HASH, in single quotes
+docker compose -f deploy/compose.yaml --env-file deploy/.env up -d --build
+```
+
+| Path | Goes to | Access |
+| --- | --- | --- |
+| `/`, `/display`, `/billboard`, `/relay/*`, `/socket.io/*` | Relay serving the built dashboard | Open; operator console needs `OPERATOR_PASSWORD` |
+| `/api/*` | CrowdVision heatmap engine | Basic auth (`CAMERA_ADMIN_USER` / password) |
+| `/control-room/*` | Flask control room, including `/control-room/phone` | Basic auth |
+
+Set `SITE_ADDRESS` to a public domain for a real certificate, or keep `localhost` (Caddy's local certificate; other devices will warn). Incidents, the database and certificates live in Docker volumes. A camera node outside Docker connects with `python src/camera_node.py --server https://operator:<password>@<site>/control-room`. The images are CPU builds; set `YOLO_DEVICE` and swap in a CUDA torch for GPU hosts.
+
 ---
 
 ## Feeding it video
