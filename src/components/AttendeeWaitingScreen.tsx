@@ -1,21 +1,20 @@
 import React from 'react';
 import { ShieldCheck, Radio } from 'lucide-react';
-import type { CrowdStatus } from '../hooks/useSocket';
+import type { CrowdState, CrowdStatus } from '../hooks/useSocket';
+import { describeCrowd } from '../utils/crowd';
 
 interface AttendeeWaitingScreenProps {
   isConnected: boolean;
   venueName?: string;
   isDrillAudience?: boolean;
-  crowdCount: number;
-  crowdStatus: CrowdStatus;
+  crowd: CrowdState | null;
 }
 
 export const AttendeeWaitingScreen: React.FC<AttendeeWaitingScreenProps> = ({
   isConnected,
   venueName,
   isDrillAudience,
-  crowdCount,
-  crowdStatus,
+  crowd,
 }) => {
   const getStatusBadge = (status: CrowdStatus) => {
     switch (status) {
@@ -39,14 +38,15 @@ export const AttendeeWaitingScreen: React.FC<AttendeeWaitingScreenProps> = ({
         };
       default:
         return {
-          label: 'SAFE',
-          bg: 'bg-emerald-950/80 border-emerald-500/40 text-emerald-400',
-          dot: 'bg-emerald-500',
+          label: 'UNKNOWN',
+          bg: 'bg-slate-900/80 border-slate-700 text-slate-400',
+          dot: 'bg-slate-500',
         };
     }
   };
 
-  const statusStyle = getStatusBadge(crowdStatus);
+  const statusStyle = getStatusBadge(crowd?.status ?? 'UNKNOWN');
+  const crowdCount = crowd && crowd.freshness === 'live' ? crowd.count : null;
 
   return (
     <div className="h-screen w-screen bg-slate-950 text-slate-100 flex flex-col justify-between p-6 overflow-hidden select-none font-sans">
@@ -111,13 +111,13 @@ export const AttendeeWaitingScreen: React.FC<AttendeeWaitingScreenProps> = ({
               Current Crowd Count
             </span>
             <span className="text-2xl font-black text-white font-mono">
-              {crowdCount}
+              {crowdCount ?? '—'}
             </span>
           </div>
         </div>
 
         <p className="text-center text-[11px] text-slate-500">
-          CrowdShield Attendee Safety Node • Live Event Stream
+          Crowd level: {describeCrowd(crowd)}
         </p>
       </footer>
     </div>

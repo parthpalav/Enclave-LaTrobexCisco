@@ -2,7 +2,18 @@ import { useEffect, useState, useCallback, useRef } from 'react';
 import { io, Socket } from 'socket.io-client';
 import { getDeviceId, randomId, relayBase } from '../services/relay';
 
-export type CrowdStatus = 'SAFE' | 'WARNING' | 'DANGER';
+export type CrowdStatus = 'SAFE' | 'WARNING' | 'DANGER' | 'UNKNOWN';
+
+export interface CrowdState {
+  count: number | null;
+  capacity: number;
+  status: CrowdStatus;
+  freshness: 'live' | 'stale' | 'unavailable';
+  source: { kind: 'camera' | 'simulated'; cameraId: string | null } | null;
+  capturedAt: string | null;
+  ageSeconds: number | null;
+  staleAfterSeconds: number;
+}
 export type Hazard = 'OVERCROWDING' | 'EARTHQUAKE' | 'FIRE' | 'GENERAL';
 export type IncidentMode = 'live' | 'drill';
 export type ClientType = 'operator' | 'attendee' | 'billboard';
@@ -96,8 +107,7 @@ export function useSocket({ clientType, audience = 'live', token = null, onUnaut
   const [incidents, setIncidents] = useState<IncidentsByMode>({ live: null, drill: null });
   const [devices, setDevices] = useState<DeviceInfo[]>([]);
   const [receipts, setReceipts] = useState<Record<string, ReceiptSummary>>({});
-  const [crowdCount, setCrowdCount] = useState(0);
-  const [crowdStatus, setCrowdStatus] = useState<CrowdStatus>('SAFE');
+  const [crowd, setCrowd] = useState<CrowdState | null>(null);
 
   const socketRef = useRef<Socket | null>(null);
   const unauthorizedRef = useRef(onUnauthorized);
@@ -154,13 +164,7 @@ export function useSocket({ clientType, audience = 'live', token = null, onUnaut
       setReceipts((prev) => ({ ...prev, [summary.incidentId]: summary })),
     );
 
-    socket.on('crowd-count', (count: number) => {
-      if (typeof count === 'number' && !Number.isNaN(count)) setCrowdCount(count);
-    });
-    socket.on('crowd-status', (status: string) => {
-      const upper = String(status).toUpperCase();
-      if (upper === 'SAFE' || upper === 'WARNING' || upper === 'DANGER') setCrowdStatus(upper);
-    });
+    socket.on('crowd-state', (state: CrowdState) => setCrowd(state));
 
     return () => {
       socket.disconnect();
@@ -200,8 +204,8 @@ export function useSocket({ clientType, audience = 'live', token = null, onUnaut
     activeIncident,
     devices,
     receipts,
-    crowdCount,
-    crowdStatus,
+    // Without a connection the last crowd reading cannot be trusted.
+    crowd: isConnected ? crowd : null,
     raiseIncident,
     clearIncident,
     reportRendered,

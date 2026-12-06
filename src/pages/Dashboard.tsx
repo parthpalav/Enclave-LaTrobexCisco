@@ -59,7 +59,7 @@ interface OperatorConsoleProps {
 }
 
 const OperatorConsole: React.FC<OperatorConsoleProps> = ({ token, onSignOut }) => {
-  const { isConnected, venue, incidents, devices, receipts, crowdCount, crowdStatus, raiseIncident, clearIncident } = useSocket({
+  const { isConnected, venue, incidents, devices, receipts, crowd, raiseIncident, clearIncident } = useSocket({
     clientType: 'operator',
     token,
     onUnauthorized: () => onSignOut('Your session has expired. Sign in again.'),
@@ -208,10 +208,9 @@ const OperatorConsole: React.FC<OperatorConsoleProps> = ({ token, onSignOut }) =
 
       <StatusPanel
         isConnected={isConnected}
-        connectedDevices={devices.length}
-        crowdCount={crowdCount}
+        connectedDevices={new Set(devices.map((d) => d.deviceId)).size}
+        crowd={crowd}
         venueCapacity={venue?.capacity ?? 0}
-        crowdStatus={crowdStatus}
       />
 
       {isEEWOverlayOpen && (
