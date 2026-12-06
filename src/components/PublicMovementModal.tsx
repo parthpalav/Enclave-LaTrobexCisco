@@ -10,7 +10,7 @@ export const PublicMovementModal: React.FC<PublicMovementModalProps> = ({ isOpen
   const [viewMode, setViewMode] = useState<'control_room' | 'local_webcam'>('control_room');
   const [isCameraActive, setIsCameraActive] = useState<boolean>(false);
   const [cameraError, setCameraError] = useState<string | null>(null);
-  const [personCount, setPersonCount] = useState<number>(0);
+  const [personCount] = useState<number>(0);
   const [serverHeadcount, setServerHeadcount] = useState<number | null>(null);
   const [serverRisk, setServerRisk] = useState<number | null>(null);
 
@@ -125,9 +125,9 @@ export const PublicMovementModal: React.FC<PublicMovementModalProps> = ({ isOpen
 
     if (!hasMediaDevices) {
       const legacyGetUserMedia =
-        (navigator as unknown as { getUserMedia?: Function }).getUserMedia ||
-        (navigator as unknown as { webkitGetUserMedia?: Function }).webkitGetUserMedia ||
-        (navigator as unknown as { mozGetUserMedia?: Function }).mozGetUserMedia;
+        (navigator as unknown as { getUserMedia?: (...args: unknown[]) => void }).getUserMedia ||
+        (navigator as unknown as { webkitGetUserMedia?: (...args: unknown[]) => void }).webkitGetUserMedia ||
+        (navigator as unknown as { mozGetUserMedia?: (...args: unknown[]) => void }).mozGetUserMedia;
 
       if (!legacyGetUserMedia) {
         setCameraError(
