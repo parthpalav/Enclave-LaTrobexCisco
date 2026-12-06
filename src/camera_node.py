@@ -17,7 +17,7 @@ Phone Setup (IP Webcam Android App — Most Reliable):
   1. Install "IP Webcam" from Play Store (free).
   2. Tap "Start Server" → note the IP shown (e.g. http://192.168.1.20:8080).
   3. On this laptop run:
-     python src/camera_node.py --server http://<HOST_IP>:5000 --source http://192.168.1.20:8080/video --id phone_1
+     python src/camera_node.py --server http://<HOST_IP>:5002 --source http://192.168.1.20:8080/video --id phone_1
 
 iPhone (EpocCam / Camo):
   Install EpocCam or Camo → exposes RTSP or USB source.
@@ -155,7 +155,7 @@ def open_source(source) -> cv2.VideoCapture:
 
 def main():
     parser = argparse.ArgumentParser(description="CrowdFlow Camera Node — Stream any camera to the Central Dashboard")
-    parser.add_argument("--server",  type=str, default="http://localhost:5000",
+    parser.add_argument("--server",  type=str, default="http://localhost:5002",
                         help="Central dashboard URL  (e.g. http://192.168.1.15:8080)")
     parser.add_argument("--source",  type=str, default="0",
                         help="Camera source: 0=webcam, rtsp://..., http://phone_ip:8080/video")

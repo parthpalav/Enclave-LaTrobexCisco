@@ -19,8 +19,8 @@ export const PublicMovementModal: React.FC<PublicMovementModalProps> = ({ isOpen
   const streamRef = useRef<MediaStream | null>(null);
   const uploadIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
-  const hostname = typeof window !== 'undefined' && window.location.hostname ? window.location.hostname : 'localhost';
-  const flaskServerUrl = `http://${hostname}:5002`;
+  // Same origin by default (proxied at /control-room), so HTTPS pages never call plain HTTP.
+  const flaskServerUrl = ((import.meta.env.VITE_CONTROL_ROOM_URL as string | undefined) || '/control-room').replace(/\/$/, '');
   const cameraIdRef = useRef<string>(`webcam_${Math.floor(Math.random() * 899 + 100)}`);
 
   // Listen for Escape key press to dismiss modal
@@ -345,7 +345,7 @@ export const PublicMovementModal: React.FC<PublicMovementModalProps> = ({ isOpen
           {viewMode === 'control_room' ? (
             /* 1. Teammate's Flask CCTV Digital Twin Control Room Feed */
             <iframe
-              src={flaskServerUrl}
+              src={`${flaskServerUrl}/`}
               title="CCTV Digital Twin & YOLO Control Room"
               className="w-full h-full border-0 bg-slate-950"
             />
