@@ -1,13 +1,14 @@
 import React, { useEffect, useRef } from 'react';
 import { AlertOctagon, Flame, Navigation, Cross, Loader2, AlertCircle, Activity } from 'lucide-react';
-import type { EmergencyPayload } from '../hooks/useSocket';
+import type { Incident } from '../hooks/useSocket';
 import { useHospitalNavigation } from '../hooks/useHospitalNavigation';
 
 interface EmergencyScreenProps {
-  payload: EmergencyPayload | null;
+  incident: Incident;
+  onRendered?: (incident: Incident) => void;
 }
 
-export const EmergencyScreen: React.FC<EmergencyScreenProps> = ({ payload }) => {
+export const EmergencyScreen: React.FC<EmergencyScreenProps> = ({ incident, onRendered }) => {
   const audioCtxRef = useRef<AudioContext | null>(null);
   const {
     isLoading,
@@ -15,6 +16,12 @@ export const EmergencyScreen: React.FC<EmergencyScreenProps> = ({ payload }) => 
     errorMessage,
     navigateToNearestHospital,
   } = useHospitalNavigation();
+
+  useEffect(() => {
+    onRendered?.(incident);
+    // Mount effects run once per incident because the parent keys this screen by incident id.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   useEffect(() => {
     // 1. Device Vibration
@@ -59,27 +66,31 @@ export const EmergencyScreen: React.FC<EmergencyScreenProps> = ({ payload }) => 
     };
   }, []);
 
-  const handleOpenMap = () => {
-    const mapsUrl = 'https://www.google.com/maps/dir/?api=1&destination=28.641889,77.230694';
-    window.open(mapsUrl, '_blank', 'noopener,noreferrer');
-  };
-
-  const formattedTime = payload?.timestamp
-    ? new Date(payload.timestamp).toLocaleTimeString()
-    : new Date().toLocaleTimeString();
-
-  const isEarthquake = payload?.disasterType === 'EARTHQUAKE' || payload?.title?.toLowerCase().includes('earthquake');
-  const bannerTitle = isEarthquake ? '🚨 EARTHQUAKE DETECTED' : '🚨 EMERGENCY ALERT';
-  const headline = isEarthquake ? 'Evacuate immediately to open ground.' : 'Overcrowding Detected';
-  const bodyCopy = isEarthquake
-    ? 'Remain calm.'
-    : (payload?.message || 'Please evacuate calmly. Proceed to the nearest exit.');
-  const detailCopy = isEarthquake
-    ? 'Avoid buildings, trees, bridges and power lines.'
-    : 'Follow instructions from emergency personnel.';
+  const { message, mode } = incident;
+  const point = message.assemblyPoint;
+  const isDrill = mode === 'drill';
+  const isEarthquake = incident.hazard === 'EARTHQUAKE';
+  const mapsUrl = point
+    ? `https://www.google.com/maps/dir/?api=1&destination=${point.latitude},${point.longitude}`
+    : null;
+  const formattedTime = new Date(incident.raisedAt).toLocaleTimeString();
+  const bannerTitle = `${isDrill ? 'DRILL · ' : ''}${message.title}`;
+  const headline = message.headline;
+  const bodyCopy = message.body;
+  const detailCopy = message.detail;
 
   return (
-    <div className="h-screen w-screen bg-red-950 text-white flex flex-col justify-between p-5 overflow-y-auto select-none font-sans border-4 border-red-600 animate-pulse">
+    <div
+      role="alert"
+      className={`min-h-screen w-screen text-white flex flex-col justify-between p-5 overflow-y-auto font-sans border-4 ${
+        isDrill ? 'bg-amber-950 border-amber-500' : 'bg-red-950 border-red-600 motion-safe:animate-pulse'
+      }`}
+    >
+      {isDrill && (
+        <p className="mb-3 rounded-xl bg-amber-500 px-3 py-2 text-center text-sm font-black uppercase tracking-widest text-amber-950">
+          Drill · this is an exercise, not a real emergency
+        </p>
+      )}
       {/* Top Warning Banner */}
       <div className="flex items-center justify-center space-x-3 bg-red-900/90 border border-red-500/60 px-4 py-3 rounded-2xl shadow-2xl shrink-0">
         <AlertOctagon className="w-7 h-7 text-red-100 animate-bounce shrink-0" />
@@ -113,16 +124,14 @@ export const EmergencyScreen: React.FC<EmergencyScreenProps> = ({ payload }) => 
         {/* Safety Directives & Location */}
         <div className="bg-red-900/70 border border-red-500/50 p-2.5 rounded-2xl max-w-xs w-full shadow-inner space-y-0.5">
           <p className="text-xs font-black text-amber-200 uppercase tracking-widest flex items-center justify-center gap-1">
-            <span>📍</span>
-            <span>Australian High Commission</span>
+            <span aria-hidden="true">📍</span>
+            <span>{message.venueName}</span>
           </p>
           <p className="text-xs font-bold text-red-100 uppercase tracking-widest mt-1">
             Do not run. Do not push.
           </p>
           <p className="text-[11px] text-red-200">
-            {isEarthquake
-              ? 'Follow instructions from emergency responders.'
-              : 'Keep clear of designated emergency corridors.'}
+            {point ? `Assembly area: ${point.name}${point.note ? `. ${point.note}` : ''}` : 'Follow staff directions to a safe area.'}
           </p>
         </div>
 
@@ -136,15 +145,25 @@ export const EmergencyScreen: React.FC<EmergencyScreenProps> = ({ payload }) => 
             <h3 className="text-sm font-bold tracking-wide">Safe Evacuation & Medical Help</h3>
           </div>
 
-          {/* Open Safe Evacuation Route Button */}
-          <button
-            onClick={handleOpenMap}
-            className="w-full py-3 px-4 bg-white hover:bg-slate-100 text-slate-900 font-extrabold text-sm rounded-2xl shadow-2xl border border-red-200 transition-all duration-150 active:scale-[0.98] cursor-pointer flex items-center justify-center space-x-2"
-            aria-label="Open Google Maps navigation to the safe evacuation point"
-          >
-            <span>🗺️</span>
-            <span>Open Safe Route in Google Maps</span>
-          </button>
+          {mapsUrl && (
+            <a
+              href={mapsUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="w-full py-3 px-4 bg-white hover:bg-slate-100 text-slate-900 font-extrabold text-sm rounded-2xl shadow-2xl border border-red-200 transition-all duration-150 active:scale-[0.98] flex items-center justify-center space-x-2"
+            >
+              <span aria-hidden="true">🗺️</span>
+              <span>Directions to {point?.name}</span>
+            </a>
+          )}
+          {message.helpContact && (
+            <a
+              href={`tel:${message.helpContact.phone}`}
+              className="w-full py-3 px-4 bg-red-900 hover:bg-red-800 text-white font-bold text-sm rounded-2xl border border-red-400 flex items-center justify-center"
+            >
+              Call {message.helpContact.label} ({message.helpContact.phone})
+            </a>
+          )}
 
           {/* Find Medical Help Button (Automated Hospital Locator) */}
           <button
@@ -182,7 +201,7 @@ export const EmergencyScreen: React.FC<EmergencyScreenProps> = ({ payload }) => 
       {/* Footer Timestamp */}
       <footer className="text-center bg-red-900/50 py-2 rounded-xl border border-red-800 shrink-0">
         <p className="text-xs font-mono text-red-200">
-          Time of Broadcast: <span className="font-bold text-white">{formattedTime}</span>
+          Raised at <span className="font-bold text-white">{formattedTime}</span>
         </p>
       </footer>
     </div>

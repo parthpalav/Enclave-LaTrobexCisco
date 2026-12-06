@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import { useSocket } from '../hooks/useSocket';
 import { Monitor, AlertOctagon, Radio, ShieldAlert, Sparkles, ShoppingBag, Trees, TrainTrack, MapPin, Clock, Activity } from 'lucide-react';
 
@@ -52,7 +53,16 @@ const FAKE_ADS: Ad[] = [
 ];
 
 export const BillboardDisplay: React.FC = () => {
-  const { isConnected, isEmergency, emergencyPayload } = useSocket();
+  const [params] = useSearchParams();
+  const audience = params.get('audience') === 'drill' ? 'drill' : 'live';
+  const { isConnected, venue, activeIncident, reportRendered } = useSocket({ clientType: 'billboard', audience });
+  const isEmergency = Boolean(activeIncident);
+
+  useEffect(() => {
+    if (activeIncident) reportRendered(activeIncident);
+    // Report once per incident id; later revisions of the same incident are a clear, not a new alert.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeIncident?.id, reportRendered]);
   const [adIndex, setAdIndex] = useState<number>(0);
   const [lastUpdatedTime, setLastUpdatedTime] = useState<string>(new Date().toLocaleTimeString());
 
@@ -70,16 +80,15 @@ export const BillboardDisplay: React.FC = () => {
   // Update last updated timestamp whenever socket status or emergency alert changes
   useEffect(() => {
     setLastUpdatedTime(new Date().toLocaleTimeString());
-  }, [isEmergency, emergencyPayload]);
+  }, [isEmergency, activeIncident, isConnected]);
 
   const currentAd = FAKE_ADS[adIndex];
-  const formattedTime = emergencyPayload?.timestamp
-    ? new Date(emergencyPayload.timestamp).toLocaleTimeString()
-    : new Date().toLocaleTimeString();
-
-  const isEarthquake = emergencyPayload?.disasterType === 'EARTHQUAKE' || emergencyPayload?.title?.toLowerCase().includes('earthquake');
-  const bannerHeader = isEarthquake ? '🚨 EARTHQUAKE WARNING 🚨' : '🚨 PUBLIC SAFETY ALERT 🚨';
-  const emergencyHeading = isEarthquake ? 'Earthquake detected. Evacuate to open ground immediately.' : 'OVERCROWDING DETECTED / EVACUATE IMMEDIATELY';
+  const message = activeIncident?.message;
+  const isDrill = activeIncident?.mode === 'drill';
+  const isEarthquake = activeIncident?.hazard === 'EARTHQUAKE';
+  const formattedTime = activeIncident ? new Date(activeIncident.raisedAt).toLocaleTimeString() : '';
+  const bannerHeader = `${isDrill ? 'DRILL · ' : ''}${message?.title ?? ''}`;
+  const emergencyHeading = message?.headline ?? '';
 
   return (
     <div className="h-screen w-screen bg-slate-950 text-slate-100 flex flex-col justify-between p-6 overflow-hidden select-none font-sans relative">
@@ -97,10 +106,10 @@ export const BillboardDisplay: React.FC = () => {
           </div>
           <div>
             <h1 className="text-xl font-extrabold tracking-wider text-white uppercase font-mono">
-              CITY DIGITAL LED DISPLAY • SECTOR 4
+              {venue?.name ?? 'CrowdShield display'}
             </h1>
             <p className="text-xs font-mono text-slate-400">
-              ROADSIDE PUBLIC INFORMATION BROADCAST NETWORK
+              {audience === 'drill' ? 'DRILL CHANNEL · PRACTICE ALERTS ONLY' : 'PUBLIC SAFETY INFORMATION'}
             </p>
           </div>
         </div>
@@ -112,14 +121,14 @@ export const BillboardDisplay: React.FC = () => {
             : 'bg-rose-950/80 border-rose-500/40 text-rose-400'
         }`}>
           <span className={`w-2.5 h-2.5 rounded-full ${isConnected ? 'bg-emerald-500 animate-ping' : 'bg-rose-500'}`} />
-          <span>{isConnected ? 'LIVE FEED ACTIVE' : 'NETWORK OFFLINE'}</span>
+          <span>{isConnected ? 'CONNECTED' : 'OFFLINE · ALERTS CANNOT ARRIVE'}</span>
         </div>
       </header>
 
       {/* Main Center Content: Switch between Advertisements Cycle & Emergency Alert Takeover */}
       {isEmergency ? (
         /* Emergency Takeover State with Geographic Location */
-        <main className="relative z-10 flex-1 my-6 bg-gradient-to-br from-red-950 via-rose-950 to-slate-950 border-8 border-red-600 rounded-3xl p-8 flex flex-col items-center justify-center text-center shadow-2xl animate-pulse space-y-5">
+        <main role="alert" className={`relative z-10 flex-1 my-6 bg-gradient-to-br border-8 rounded-3xl p-8 flex flex-col items-center justify-center text-center shadow-2xl space-y-5 ${isDrill ? 'from-amber-950 via-amber-900 to-slate-950 border-amber-500' : 'from-red-950 via-rose-950 to-slate-950 border-red-600 motion-safe:animate-pulse'}`}>
           <div className="flex items-center space-x-3 bg-red-900/90 border border-red-500/60 px-6 py-3 rounded-2xl shadow-2xl">
             <ShieldAlert className="w-9 h-9 text-red-100 animate-bounce shrink-0" />
             <h2 className="text-2xl font-black tracking-widest text-white uppercase">
@@ -153,12 +162,12 @@ export const BillboardDisplay: React.FC = () => {
             </div>
 
             <p className="text-lg font-bold text-red-100 max-w-xl mx-auto leading-relaxed">
-              AVOID ENTERING THE AFFECTED AREA. EMERGENCY SERVICES ARE RESPONDING.
+              {message?.body} {message?.detail}
             </p>
           </div>
 
           <div className="bg-red-900/80 border border-red-500 px-6 py-2 rounded-2xl text-xs font-mono text-white font-bold tracking-widest">
-            TIME OF BROADCAST: {formattedTime}
+            RAISED AT {formattedTime}
           </div>
         </main>
       ) : (
@@ -191,7 +200,7 @@ export const BillboardDisplay: React.FC = () => {
       <footer className="relative z-10 bg-slate-900/90 border border-slate-800 px-6 py-3 rounded-2xl flex items-center justify-between text-xs font-mono text-slate-400 backdrop-blur-md">
         <div className="flex items-center space-x-2">
           <Radio className="w-4 h-4 text-cyan-400 animate-pulse" />
-          <span>BROADCAST CHANNEL: PUBLIC-EMERGENCY-DISPLAY-01</span>
+          <span>CHANNEL: {audience === 'drill' ? 'DRILL' : 'LIVE'}</span>
         </div>
         <div className="flex items-center space-x-2 text-slate-300 font-bold">
           <Clock className="w-3.5 h-3.5 text-cyan-400" />
