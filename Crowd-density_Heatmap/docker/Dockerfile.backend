@@ -18,8 +18,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /app
 
+# CPU torch first, so pip does not pull the multi-GB CUDA wheels on x86.
+ARG TORCH_INDEX=https://download.pytorch.org/whl/cpu
+RUN pip install --upgrade pip && pip install torch torchvision --index-url ${TORCH_INDEX}
 COPY backend/requirements.txt ./requirements.txt
-RUN pip install --upgrade pip && pip install -r requirements.txt
+RUN pip install -r requirements.txt
+
+# Pinned, checksum-verified weights baked into the image (same as scripts/fetch_models.sh).
+RUN curl -fsSL -o yolov8s.pt https://github.com/ultralytics/assets/releases/download/v8.3.0/yolov8s.pt \
+    && echo "1f47a78bf100391c2a140b7ac73a1caae18c32779be7d310658112f7ac9aa78a  yolov8s.pt" | sha256sum -c -
 
 COPY backend/ ./
 

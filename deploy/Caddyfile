@@ -1,0 +1,27 @@
+# One HTTPS origin for every screen. SITE_ADDRESS is a domain (Let's Encrypt) or
+# "localhost" / an IP (Caddy's own local certificate authority).
+{$SITE_ADDRESS:localhost} {
+	encode gzip
+
+	# Camera admin surfaces have no login of their own, so they sit behind basic auth.
+	# Attendee screens, billboards and the relay stay open.
+	@cameraAdmin path /control-room /control-room/* /api/*
+	basic_auth @cameraAdmin {
+		{$CAMERA_ADMIN_USER:operator} {$CAMERA_ADMIN_HASH}
+	}
+
+	redir /control-room /control-room/
+	handle_path /control-room/* {
+		reverse_proxy control-room:5002 {
+			flush_interval -1
+		}
+	}
+	handle /api/* {
+		reverse_proxy crowdvision:8000 {
+			flush_interval -1
+		}
+	}
+	handle {
+		reverse_proxy relay:5001
+	}
+}

@@ -1,0 +1,82 @@
+# CrowdShield full stack behind one HTTPS origin.
+#   cp deploy/.env.example deploy/.env   # then fill it in
+#   docker compose -f deploy/compose.yaml --env-file deploy/.env up -d --build
+name: crowdshield
+
+services:
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      SITE_ADDRESS: ${SITE_ADDRESS:-localhost}
+      CAMERA_ADMIN_USER: ${CAMERA_ADMIN_USER:-operator}
+      CAMERA_ADMIN_HASH: ${CAMERA_ADMIN_HASH:?run "docker run --rm caddy:2-alpine caddy hash-password" and set CAMERA_ADMIN_HASH}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+    depends_on: [relay, crowdvision, control-room]
+
+  relay:
+    build: { context: .., dockerfile: deploy/Dockerfile.web }
+    restart: unless-stopped
+    environment:
+      OPERATOR_PASSWORD: ${OPERATOR_PASSWORD:?set OPERATOR_PASSWORD}
+      CROWDSHIELD_SECRET: ${CROWDSHIELD_SECRET:?set CROWDSHIELD_SECRET}
+      TELEMETRY_KEY: ${TELEMETRY_KEY:-}
+      CROWDVISION_URL: http://crowdvision:8000/api/v1
+      CROWD_CAMERA_ID: ${CROWD_CAMERA_ID:-cam-1}
+    volumes:
+      - relay-data:/data
+      # Optional: your own venue file
+      # - ./venue.json:/app/config/venue.json:ro
+
+  crowdvision:
+    build: { context: ../Crowd-density_Heatmap, dockerfile: docker/Dockerfile.backend }
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: postgresql+asyncpg://crowdvision:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@postgres:5432/crowdvision
+      REDIS_URL: redis://redis:6379/0
+      ENVIRONMENT: production
+      YOLO_DEVICE: ${YOLO_DEVICE:-cpu}
+      CORS_ORIGINS: https://${SITE_ADDRESS:-localhost}
+    volumes:
+      - ../data:/app/data:ro   # recorded clips the API may open
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+
+  control-room:
+    build: { context: .., dockerfile: deploy/Dockerfile.control-room }
+    restart: unless-stopped
+
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: crowdvision
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: crowdvision
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U crowdvision"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  caddy-data:
+  relay-data:
+  pgdata:
