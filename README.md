@@ -2,7 +2,7 @@
 
 **Real-time crowd safety monitoring and emergency broadcasting for events and public spaces.**
 
-CrowdShield watches a venue through ordinary cameras (CCTV, laptop webcams, phones, or recorded video), counts the people in view with a YOLO neural network, turns that into a live crowd-density heatmap, forecasts how the crowd will grow, and flags stampede risk. When something goes wrong, an operator can push an emergency alert to every phone and digital billboard connected to the event with one click. An earthquake early-warning simulation can raise that alert on its own.
+CrowdShield watches a venue through ordinary cameras (CCTV, laptop webcams, phones, or recorded video), counts the people in view with a YOLO neural network, turns that into a live crowd-density heatmap, forecasts how the crowd will grow, and flags stampede risk. When something goes wrong, an operator can push an emergency alert to every phone and digital billboard connected to the event with one click. Alerts start as drills; live alerts are switched on per venue. An earthquake early-warning simulation can start a drill on its own.
 
 Built for the **La Trobe x Cisco Enclave** hackathon.
 
@@ -38,10 +38,10 @@ Built for the **La Trobe x Cisco Enclave** hackathon.
 | Crowd level classification: `low`, `moderate`, `crowded`, `overcrowded` | Heatmap panel badges |
 | Multi-camera "digital twin" control room (up to 4 cameras), with cross-camera de-duplication of people | Flask control room (port 5002) and the **Public Movement** view |
 | Headcount forecasts 30 s, 60 s and 120 s ahead, and a stampede risk score | Flask control room |
-| One-click **SOS broadcast** to every connected phone and billboard | Admin dashboard **Raise SOS** button |
+| Confirmed **alert broadcast** (drill or live) to every connected phone and billboard, with delivery receipts | Admin dashboard **Raise SOS** button |
 | Attendee phone page (join by QR code): calm "you are safe" screen that switches to evacuation instructions, Google Maps directions and nearest hospital lookup | `/display` |
 | Roadside digital billboard: cycles adverts, takes over the screen in an emergency | `/billboard` |
-| Earthquake early-warning simulation (SEISMOS) that automatically triggers an SOS | **Disaster Detection → Earthquake** |
+| Earthquake early-warning simulation (SEISMOS) that starts an earthquake drill | **Disaster Detection → Earthquake** |
 | Spoken voice announcement on the admin console during an emergency | Admin dashboard |
 | Phones and spare laptops can be used as extra cameras from the browser | `http://<host>:5002/phone`, `/connect_camera` |
 | CSV logging of people counts with GPS location | `Crowd-density_Heatmap/ieee_csv_logger.py` |
@@ -69,7 +69,7 @@ flowchart LR
     end
 
     subgraph "Port 5001 - Central server (Node + Socket.IO)"
-        SIO[Device registry<br/>crowd status<br/>SOS broadcast]
+        SIO[Device registry<br/>crowd status<br/>incident store]
     end
 
     subgraph "Port 5173 - CrowdShield web app (React + Vite)"
@@ -85,9 +85,9 @@ flowchart LR
     LP -- JPEG frames --> DT
     HM -- REST + WebSocket frames --> ADM
     DT -- iframe + /api/analytics --> ADM
-    ADM -- raise-sos / clear-sos --> SIO
-    SIO -- sos-alert / clear-alert --> ATT
-    SIO -- sos-alert / clear-alert --> BB
+    ADM -- incident:raise / incident:clear --> SIO
+    SIO -- incident / incident-snapshot --> ATT
+    SIO -- incident / incident-snapshot --> BB
     SIO -- crowd + device counts --> ADM
     EEW -- postMessage EEW_FLAG_E --> ADM
 ```
@@ -95,7 +95,7 @@ flowchart LR
 | Service | Port | Folder | Job |
 | --- | --- | --- | --- |
 | **CrowdShield web app** | `5173` | `src/` (TypeScript), `public/`, `index.html` | The admin dashboard, attendee phone screen and billboard. Vite proxies `/api` to port 8000. |
-| **Central server** | `5001` | `server/` | Node.js + Socket.IO. Counts connected devices and relays SOS alerts to every screen. Also runs a crowd-count simulator that ticks every 3 s (see [Known limitations](#known-limitations)). |
+| **Central server** | `5001` | `server/` | Node.js + Socket.IO. Signs in operators, saves each incident to disk before sending it, tracks which screens received it, and reports the crowd level from one CrowdVision camera. |
 | **Digital twin control room** | `5002` | `src/*.py` | Flask. Runs the full per-camera pipeline (detection, tracking, optical flow, divergence risk, advection forecast, digital twin) for up to four cameras and fuses them into one global headcount. |
 | **CrowdVision heatmap engine** | `8000` | `Crowd-density_Heatmap/backend/` | FastAPI. Detects people and renders the density heatmap shown on the admin dashboard. Swagger docs at `/docs`. Postgres and Redis are optional. |
 
@@ -253,42 +253,37 @@ flowchart TB
     S6 --> VF["GET /video_feed/camera_id<br/>MJPEG"]
 ```
 
-#### Manual SOS broadcast
+#### Raising and clearing an incident
 
 ```mermaid
 sequenceDiagram
     autonumber
     actor Op as Operator
     participant D as Admin dashboard
-    participant G as Browser geolocation
-    participant S as Node server :5001
-    participant A as Attendee phones
-    participant B as Billboards
+    participant S as Relay :5001
+    participant F as Incident file on disk
+    participant A as Screens in that audience
 
-    Op->>D: Click Raise SOS
-    D->>D: Check socket is connected
-    D->>Op: ConfirmationModal
-    Op->>D: Confirm
-    D->>G: getCurrentPosition, 4 s timeout
-    G-->>D: lat, lon or error
-    D->>S: emit raise-sos with disasterType OVERCROWDING, lat, lon
-    S->>S: Build sos-alert payload
-    S-->>D: sos-alert
-    S-->>A: sos-alert
-    S-->>B: sos-alert
-    D->>D: Toast + spoken announcement + Clear Alert button
-    A->>A: EmergencyScreen with Maps route and Find Medical Help
-    B->>B: Full-screen PUBLIC SAFETY ALERT
-    Op->>D: Click Clear Alert
-    D->>S: emit clear-sos
-    S-->>D: clear-alert
-    S-->>A: clear-alert
-    S-->>B: clear-alert
-    A->>A: Back to waiting screen
-    B->>B: Back to ad rotation
+    Op->>D: Sign in (POST /relay/auth/login)
+    Op->>D: Raise alert, pick hazard, Drill or Live
+    D->>S: incident:raise {hazard, mode, requestId}, waits for ack
+    S->>S: Re-check the session token
+    S->>S: Live only if LIVE_ALERTS=enabled and the venue file is ready
+    S->>F: Write new state to a temp file, then rename
+    F-->>S: Committed
+    S-->>D: ack {incident}
+    S-->>A: incident (live screens never see drills)
+    A->>S: incident:receipt received, then rendered
+    S-->>D: incident-receipts (received / rendered counts)
+    Op->>D: Clear alert or End drill
+    D->>S: incident:clear {incidentId}
+    S->>F: Commit the cleared revision
+    S-->>A: incident with state cleared
 ```
 
-#### Automatic earthquake SOS
+If the ack never arrives, the dashboard retries with the same `requestId`, so a retry can not raise a second alert. A different hazard while one is active needs the operator to confirm a replacement. A screen that connects late gets the active incident in `incident-snapshot`.
+
+#### Earthquake simulator (drills only)
 
 ```mermaid
 sequenceDiagram
@@ -296,23 +291,19 @@ sequenceDiagram
     actor Op as Operator
     participant D as Admin dashboard
     participant E as SEISMOS iframe /eew.html
-    participant S as Node server :5001
-    participant C as Phones and billboards
+    participant S as Relay :5001
+    participant C as Drill screens
 
     Op->>D: Disaster Detection, then Earthquake
     D->>E: Open overlay iframe
-    loop Every animation frame, 55 s cycle
-        E->>E: Simulate P-wave and S-wave, compute risk
-    end
-    E->>E: Risk severe for 3 s, set flag E
-    E-->>D: postMessage type EEW_FLAG_E, value true
-    D->>D: Read geolocation, 3 s timeout
-    D->>S: emit raise-sos with disasterType EARTHQUAKE
-    S-->>D: sos-alert
-    S-->>C: sos-alert
-    D->>D: Banner: Automatic SOS Triggered, Reason Earthquake Detection
-    C->>C: Earthquake evacuation instructions
+    E->>E: Simulated P-wave and S-wave, risk severe for 3 s
+    E-->>D: postMessage EEW_FLAG_E (accepted only from this iframe)
+    D->>S: incident:raise {hazard EARTHQUAKE, mode drill, source seismos-drill}
+    S-->>C: incident
+    C->>C: Drop, cover, hold on; routes appear after "shaking has stopped"
 ```
+
+The simulator can never start a live alert; the relay refuses it with `simulator_must_be_drill`.
 
 #### Phone or laptop as a camera
 
@@ -325,19 +316,20 @@ sequenceDiagram
     participant W as CameraWorker
     participant D as Dashboard Public Movement
 
+    P->>F: POST /api/enroll {camera_id} (behind the operator login)
+    F-->>P: Upload token for that camera only
     loop About 6 to 15 frames per second
-        P->>F: POST /api/stream_upload with frame JPEG and camera_id
-        F->>F: Validate camera_id, decode, downscale to 720 px wide
+        P->>F: POST /api/stream_upload with frame, camera_id, X-Camera-Token
+        F->>F: Check token, decode, downscale to 720 px wide
         F->>M: push_laptop_frame
-        M->>M: Find or assign floor-plan slot
         M->>W: Queue frame, drop old frames
-        F-->>P: 200 success, or error if no slot is free
+        F-->>P: 200, 401 bad token, or 409 no free slot
     end
     W->>W: Run the 6-stage pipeline
     loop Every 1.5 s
         D->>F: GET /api/analytics
         F->>M: get_global_analytics
-        M-->>F: Fused headcount, risk, forecasts
+        M-->>F: De-duplicated headcount, risk, forecasts
         F-->>D: JSON
     end
 ```
@@ -347,23 +339,23 @@ sequenceDiagram
 ```mermaid
 stateDiagram-v2
     [*] --> Connecting
-    Connecting --> Safe: Socket.IO connect
+    Connecting --> Safe: session + incident-snapshot
     Safe --> Offline: disconnect
-    Offline --> Safe: reconnect, retried every 1 s
-    Safe --> Emergency: sos-alert
-    Emergency --> Safe: clear-alert
+    Offline --> Safe: reconnect, snapshot replays active incident
+    Safe --> Emergency: incident active
+    Emergency --> Safe: incident cleared
 
     state Safe {
         [*] --> Waiting
-        Waiting: Phone shows "You are currently safe" + live crowd count
-        Waiting: Billboard rotates ads every 5 s
+        Waiting: Phone shows crowd level for the covered area, or "unavailable"
+        Waiting: Billboard shows placeholder content
     }
 
     state Emergency {
-        [*] --> Overcrowding
-        [*] --> Earthquake
-        Overcrowding: disasterType OVERCROWDING
-        Earthquake: disasterType EARTHQUAKE
+        [*] --> Live
+        [*] --> Drill
+        Live: venue message, assembly point route, help contact
+        Drill: "This is a drill" banner, no help call or hospital search
     }
 ```
 
@@ -627,29 +619,27 @@ Extra cameras join from a browser. Open `/phone` on a phone or `/connect_camera`
 | --- | --- |
 | ![Phone capture page](docs/screenshots/15-phone-capture.png) | ![Connect camera page](docs/screenshots/16-connect-camera.png) |
 
-### 5. Raising an SOS
+### 5. Raising an alert
 
-Click **Raise SOS**. A confirmation dialog prevents accidental broadcasts:
+Sign in, then click **Raise SOS**. The dialog always opens on **Drill**. **Live** is greyed out unless the relay runs with `LIVE_ALERTS=enabled` and a venue file that is not the bundled example.
 
-![SOS confirmation dialog](docs/screenshots/06-sos-confirm.png)
+![Alert confirmation dialog](docs/screenshots/06-sos-confirm.png)
 
-After **Confirm**, the dashboard reads the operator's GPS position, sends the alert through the central server to every connected device, starts a spoken evacuation announcement, and shows a green **Clear Alert** button:
+After **Confirm**, the relay saves the incident to disk, then sends it to the screens in that audience. The dashboard shows how many screens received and rendered it, speaks the venue's message, and shows **Clear alert** (or **End drill**). If the relay does not answer, the dashboard says so and retries with the same request id. Screenshots in this section come from an earlier build and may differ in wording.
 
-![Dashboard with SOS active](docs/screenshots/07-dashboard-sos-active.png)
-
-Click **Clear Alert** to return every screen to normal.
+![Dashboard with an alert active](docs/screenshots/07-dashboard-sos-active.png)
 
 ### 6. Attendee phone screen
 
-Attendees scan the QR code and land on `/display`. Normally they see a calm "You are currently safe" screen with the live crowd count and status. When an SOS goes out, the screen turns red: it shows the alert, a **Google Maps** route to the safe evacuation point, and **Find Medical Help**, which looks up the nearest hospital through OpenStreetMap and opens directions to it.
+Attendees scan the QR code and land on `/display`. Normally they see the crowd level for the area the camera covers, or *unavailable* when no live camera reports. During an incident the screen shows the venue's message, a route to the assembly point from the venue file and the help contact. Drills say so at the top and hide the help call and hospital search. If the phone blocks the map tab, a plain link stays on screen.
 
-| Normal | Overcrowding SOS | Earthquake SOS |
+| Normal | Overcrowding | Earthquake |
 | --- | --- | --- |
 | ![Attendee waiting screen](docs/screenshots/08-attendee-waiting.png) | ![Attendee emergency screen](docs/screenshots/09-attendee-emergency.png) | ![Attendee earthquake screen](docs/screenshots/10-attendee-earthquake.png) |
 
 ### 7. Digital billboard
 
-`/billboard` is designed for public LED screens. It cycles adverts every 5 seconds, and an alert takes over the whole screen with the warning, the reported location and the broadcast time.
+`/billboard` is for venue screens. The normal state shows placeholder content (sample adverts, not a real ad feed). An incident takes over the whole screen with the venue's message, the assembly area and the time it was raised.
 
 ![Billboard normal state](docs/screenshots/11-billboard-normal.png)
 
@@ -657,17 +647,13 @@ Attendees scan the QR code and land on `/display`. Normally they see a calm "You
 | --- | --- |
 | ![Billboard emergency](docs/screenshots/12-billboard-emergency.png) | ![Billboard earthquake](docs/screenshots/13-billboard-earthquake.png) |
 
-### 8. Disaster Detection: earthquake early warning
+### 8. Disaster Detection: earthquake drill simulator
 
-**Disaster Detection** opens the hazard menu. **Earthquake** is live; **Flood** is a placeholder.
+**Disaster Detection** opens the hazard menu. **Earthquake** opens **SEISMOS**, a simulated seismic sensor (`public/eew.html`, labelled *simulated, not live seismic data*). **Flood** is a placeholder.
 
 ![Disaster detection menu](docs/screenshots/18-disaster-menu.png)
 
-**Earthquake** opens **SEISMOS**, a simulated seismic sensor (`public/eew.html`, clearly labelled *simulated demo, not live seismic data*). It runs a 55-second cycle through normal monitoring, micro-tremors, P-wave detection and S-wave arrival:
-
-![SEISMOS normal monitoring](docs/screenshots/19-eew-simulation.png)
-
-When the shaking stays severe for 3 seconds, SEISMOS sets **Flag E** and sends an `EEW_FLAG_E` message to the dashboard. The dashboard then raises an `EARTHQUAKE` SOS automatically, with no operator click. Phones and billboards switch to earthquake instructions (see sections 6 and 7) and a banner on the dashboard shows *Automatic SOS Triggered • Reason: Earthquake Detection*.
+SEISMOS runs a 55-second cycle through normal monitoring, micro-tremors, P-wave detection and S-wave arrival. When the shaking stays severe for 3 seconds it tells the dashboard, which starts an **earthquake drill**. It can not start a live alert.
 
 ![SEISMOS during an event](docs/screenshots/20-eew-auto-sos.png)
 
@@ -687,14 +673,16 @@ The heatmap engine is a standalone microservice that other systems can call. Int
 | `Crowd-density_Heatmap/backend/.env` (copy from `.env.example`) | Heatmap engine: YOLO model and device, heatmap look (`HEATMAP_SIGMA`, `HEATMAP_COLORMAP`, `HEATMAP_MODE`), crowd-level thresholds, max cameras, database and Redis URLs, logging |
 | `data/cctv_device_slots.json` | Which camera ID owns which quarter of the digital-twin floor plan (max 4) |
 | `data/camera_calibrations.json` | Per-camera homography points (camera pixels to floor plan) |
-| `server/config/venue.json` (or `VENUE_CONFIG`) | Venue name, capacity, crowd thresholds, telemetry camera and stale time, help contact, assembly points and the message for each hazard. The bundled file is an example and the dashboard says so. |
+| `server/config/venue.json` (or `VENUE_CONFIG`) | Venue name, capacity, thresholds, the telemetry camera and the area it covers (`coverage`: `scope` zone or venue, `name`, `capacity`), help contact, assembly points and the message for each hazard. The bundled file is marked `isExample` and can not be used for live alerts. |
 | `src/multi_camera_manager.py` | `MAX_CCTV_DEVICES = 4`, `STAMPEDE_RISK_THRESHOLD = 0.60`, `STALE_RESULT_SEC = 3`. The control room is for evaluation: its alerts need motion risk, and stale cameras drop out of totals. |
 
 Central server environment variables:
 
 | Variable | Purpose |
 | --- | --- |
-| `OPERATOR_PASSWORD` | Password for the operator console (random one printed if unset) |
+| `OPERATOR_PASSWORD` | Shared operator password (random one printed if unset and no accounts are given) |
+| `OPERATOR_ACCOUNTS` | Named logins instead, `name:password,name:password`; the audit log records who acted |
+| `LIVE_ALERTS=enabled` | Allow live alerts. Off by default (drills only). The relay refuses to start if the venue file is not ready. |
 | `CROWDSHIELD_SECRET` | Signs operator sessions; set it so sessions survive restarts |
 | `TELEMETRY_KEY` | Lets a camera service push counts to `POST /relay/telemetry` |
 | `CROWDVISION_URL`, `CROWD_CAMERA_ID` | Poll one CrowdVision camera for the crowd count (URL includes `/api/v1`) |
@@ -710,22 +698,23 @@ Web app: `VITE_SOCKET_URL` and `VITE_CONTROL_ROOM_URL` override the same-origin 
 
 ### Central server: Socket.IO on port 5001
 
-| Direction | Event | Payload |
-| --- | --- | --- |
-Operators connect with a signed token (`auth: { token }`); screens connect with `auth: { clientType, audience: "live" | "drill", deviceId }`.
+Operators connect with a signed token (`auth: { token }`); screens connect with `auth: { clientType, audience: "live" | "drill", deviceId }`. Every operator command re-checks the token, so a signed-out or expired session stops working at once.
 
 | Direction | Event | Payload |
 | --- | --- | --- |
-| operator → server | `incident:raise` (ack) | `{ hazard, mode: "live" \| "drill", source, requestId }` |
-| operator → server | `incident:clear` (ack) | `{ incidentId }` |
-| screen → server | `incident:receipt` | `{ incidentId, stage: "received" \| "rendered" }` |
-| server → client | `session` | `{ venue }` |
+| operator → server | `incident:raise` (ack) | `{ hazard, mode: "live" \| "drill", source, requestId, replaces? }` |
+| operator → server | `incident:clear` (ack) | `{ incidentId, requestId }` |
+| screen → server | `incident:receipt` | `{ incidentId, revision, stage: "received" \| "rendered" }` |
+| server → client | `session` | `{ venue }` (includes `liveEnabled`) |
 | server → client | `incident-snapshot` | active incidents for that audience, sent on every connect |
 | server → client | `incident` | one incident with its `revision` |
 | server → operators | `devices`, `incident-receipts` | connected screens; received and rendered counts |
-| server → all | `crowd-state` | `{ count, status, freshness, source, ageSeconds }` |
+| server → operators | `session-ended` | the token expired or was revoked |
+| server → all | `crowd-state` | `{ count, status, freshness, source, scope, scopeName, capacity, ageSeconds }`; live screens get no count unless the reading is live |
 
-HTTP: `POST /relay/auth/login`, `GET /relay/venue`, `GET /relay/incidents`, `POST /relay/telemetry` (with `X-Telemetry-Key`), `GET /relay/health`, `GET /health`. More detail in [`server/README.md`](server/README.md).
+Ack errors include `live_disabled`, `simulator_must_be_drill`, `active_incident_exists`, `request_id_reused` and `session_expired`.
+
+HTTP: `POST /relay/auth/login`, `POST /relay/auth/logout`, `GET /relay/auth/session`, `GET /relay/venue`, `GET /relay/incidents`, `POST /relay/telemetry` (with `X-Telemetry-Key`), `GET /relay/health`, `GET /health`. More detail in [`server/README.md`](server/README.md).
 
 ### Control room: Flask on port 5002
 
@@ -733,11 +722,12 @@ HTTP: `POST /relay/auth/login`, `GET /relay/venue`, `GET /relay/incidents`, `POS
 | --- | --- | --- |
 | GET | `/` | Control-room web page |
 | GET | `/phone`, `/connect_camera` | Browser camera nodes |
-| GET | `/video_feed/<camera_id>` | Annotated MJPEG stream for one camera |
-| POST | `/api/stream_upload` | Push one JPEG frame, at most 2 MB and 4096×4096 (`multipart`: `frame`, `camera_id`, `device_name`) |
+| GET | `/video_feed/<camera_id>` | Annotated MJPEG stream for one camera (404 for unknown ids) |
+| POST | `/api/enroll` | `{camera_id}`: issue an upload token for that camera. Behind the operator login. |
+| POST | `/api/stream_upload` | Push one JPEG frame, at most 2 MB and 4096×4096 (`multipart`: `frame`, `camera_id`, `device_name`; header `X-Camera-Token`) |
 | POST | `/api/add_camera` | `{camera_id, name, source}`: open a webcam index, RTSP or HTTP source on the server |
 | POST | `/api/remove_camera` | `{camera_id}`: stop a camera and free its slot |
-| POST | `/api/heartbeat` | `{camera_id}`: keep-alive from camera nodes |
+| POST | `/api/heartbeat` | `{camera_id}` with `X-Camera-Token`: keep-alive (404 for a camera that never uploaded) |
 | GET | `/api/analytics` | Global headcount, max risk, 30/60/120 s forecasts, per-camera health, digital-twin avatars, alerts |
 | GET | `/api/alarm_event` | `STAMPEDE_A` as plain text when a stampede alert is active, otherwise `204 No Content` |
 
@@ -747,14 +737,15 @@ HTTP: `POST /relay/auth/login`, `GET /relay/venue`, `GET /relay/incidents`, `POS
 | --- | --- | --- |
 | GET | `/health` | Status, compute device, active cameras, uptime |
 | POST | `/camera/add`, `/camera/remove` | Start or stop a camera pipeline |
-| GET | `/camera/list` | Cameras with FPS and people count |
-| GET | `/analytics/current`, `/analytics/history`, `/analytics/alerts` | Live and stored analytics (history needs Postgres) |
+| GET | `/camera/list?include_disabled=true` | Cameras with FPS and people count |
+| GET | `/analytics/current?fresh=true` | Latest reading with `state`, `source_kind`, `stale` and `captured_at`; `fresh=true` refuses old data |
+| GET | `/analytics/history`, `/analytics/alerts` | Stored analytics and alerts (needs Postgres; 503 when storage is down) |
 | GET | `/heatmap/latest` | Latest heatmap frame as base64 JPEG |
 | GET | `/stream/mjpeg?camera_id=&kind=overlay\|raw` | MJPEG stream |
-| WS | `/stream/live?camera_id=` | JSON frames: heatmap image, raw image, analytics, status |
-| POST/GET | `/location/update`, `/location/current` | Device GPS location for the CSV logger |
+| WS | `/stream/live?camera_id=` | JSON frames; follows a replaced camera, closes with 4404 when it is removed |
+| POST/GET | `/location/update`, `/location/current?camera_id=` | Device GPS location for one camera, kept for an hour, for the CSV logger |
 
-Full reference: [`Crowd-density_Heatmap/docs/API.md`](Crowd-density_Heatmap/docs/API.md). Architecture and Docker deployment notes for the engine are in the same folder.
+Replacing a camera starts the new source first and swaps only once it streams (`REPLACE_READY_SECONDS`, default 20). Full reference: [`Crowd-density_Heatmap/docs/API.md`](Crowd-density_Heatmap/docs/API.md).
 
 ### CSV people-count logger
 
@@ -763,7 +754,7 @@ source Crowd-density_Heatmap/backend/.venv/bin/activate
 python Crowd-density_Heatmap/ieee_csv_logger.py --interval 120 --output ieee_people_count.csv
 ```
 
-The logger appends `Serial_Number, Date, Time, Timestamp, People_Count, Camera_ID, Location, Latitude, Longitude` every interval. Options include `--camera-id`, `--location`, `--lat/--lon`, `--run-once`, and `--serial-port`/`--baudrate` for writing the rows to a hardware serial port.
+The logger appends `Serial_Number, Date, Time, Timestamp, People_Count, Camera_ID, Location, Latitude, Longitude, Count_Status, Location_Source` every interval. When the engine is unreachable it writes an empty count with the reason in `Count_Status`, never a fake zero. Location comes from `--lat/--lon` or the camera's phone; there is no IP lookup. Options include `--camera-id`, `--location`, `--run-once`, and `--serial-port`/`--baudrate`. The output CSV is git-ignored.
 
 ### Standalone desktop pipeline
 
@@ -781,17 +772,20 @@ python src/main.py --source 0 --backend farneback --save-json out.json
 ```bash
 source Crowd-density_Heatmap/backend/.venv/bin/activate
 
-# Flask control room (10 tests)
+# Flask control room
 python -m pytest -q tests
 
-# Heatmap engine (18 tests)
+# Heatmap engine
 cd Crowd-density_Heatmap/backend && python -m pytest -q && cd ../..
 
-# Web app type-check
-npx tsc -b
+# Relay
+cd server && npm test && cd ..
+
+# Web app type-check and lint
+npx tsc -b && npm run lint
 ```
 
-All three passed when this README was written.
+GitHub Actions runs all of these, plus the CrowdVision frontend build and a check of the Docker config, on every pull request.
 
 ---
 
@@ -799,14 +793,19 @@ All three passed when this README was written.
 
 | Symptom | Cause and fix |
 | --- | --- |
-| Dashboard header shows `OFFLINE` and SOS says *Unable to reach server* | The Node server on port 5001 is not running, or the device cannot reach it. Start `server/` and use the laptop's LAN IP on other devices. |
+| Dashboard header shows `OFFLINE` and raising says *not connected* | The relay on port 5001 is not running, or the device can not reach it. Start `server/` and use the laptop's LAN IP on other devices. |
+| **Live** is greyed out in the alert dialog | The relay runs drills only. Set `LIVE_ALERTS=enabled` with your own venue file (not the example). |
+| Relay exits with *venue config is not ready for live alerts* | The venue file is the example, or lacks assembly points, messages or a help contact. Fix the listed items. |
+| Attendee screen shows crowd level *unavailable* | No live camera has reported for the telemetry camera in `staleAfterSeconds`. Check `CROWDVISION_URL` and `CROWD_CAMERA_ID`. Recorded clips show only to operators and drill screens. |
 | Heatmap panel says *DISCONNECTED / Backend service offline* | The FastAPI engine on port 8000 is not running. |
 | Heatmap shows `0 PPL` on the sample video | `data/sample_crowd.mp4` is synthetic circles, not people. Use real footage. |
 | Control-room camera is `STALE` or black | macOS has not granted your terminal camera access, or no frames are arriving. Grant camera permission, or stream a video with `camera_node.py`. |
 | `OpenCV: not authorized to capture video` in the Flask log | Same macOS camera-permission issue. The rest of the system keeps working. |
 | *Insecure Context (HTTP)* when starting the webcam from another device | Browsers allow the camera only on `https://` or `localhost`. Run the Flask server with `--https`, or use the laptop itself. |
 | `camera_node.py` cannot connect | Pass `--server http://<host>:5002` (or the dashboard URL ending in `/control-room` when proxied). |
-| Camera node gets HTTP 500 / 409 | All four camera slots are taken. Reuse an ID from `data/cctv_device_slots.json` or edit that file. |
+| Camera node gets HTTP 401 | The upload token is missing or wrong. Phones and laptops enroll from the control-room pages; headless nodes take `--token` (or `CAMERA_TOKEN`) from `CAMERA_TOKENS`. |
+| Camera node gets HTTP 409 | All four camera slots are taken. Reuse an ID from `data/cctv_device_slots.json` or remove a camera. |
+| Phones warn about the certificate on the Docker stack | With `SITE_ADDRESS=localhost` Caddy uses its own local CA. Use a real domain, or trust Caddy's root certificate on each device. |
 | Port already in use | Find the process with `lsof -iTCP:<port> -sTCP:LISTEN`, then stop it. |
 | First start is slow | Ultralytics and PyTorch are loading, and missing weights are downloading. |
 
@@ -814,17 +813,15 @@ All three passed when this README was written.
 
 ## Known limitations
 
-This is a hackathon prototype. Read these before relying on it.
+This is a pilot-stage prototype. Read these before relying on it.
 
-- **The central server's crowd count is simulated.** `server/services/crowdSimulation.js` emits a random count (20–99) every 3 seconds. That number drives the footer *Current Crowd Count* / *Crowd Status* and the attendee screen. The real YOLO counts appear in the heatmap panel and the control room. To use real counts, call `updateCrowdCount(count, io)` with them.
-- **Some values are hard-coded for the demo:**
-  - The billboard and attendee emergency screens show the location *Australian High Commission*.
-  - The heatmap panel's **Fill Sample Path** button points at `/Users/parthspalav/Downloads/video.mp4` (`src/components/heatmap/HeatmapPanel.tsx`). Change `SAMPLE_VIDEO_PATH` or type your own path.
-  - Venue capacity is fixed at 100.
-- **Alert state lives in memory only.** A device that connects *after* an SOS was raised does not see the active alert until the next broadcast. Restarting the Node server clears all state.
-- **No authentication.** Anyone on the network who can reach port 5001 can raise or clear an SOS, and CORS is open (`*`). Run it only on a trusted network.
-- **Make Call, Send SMS and Flood detection** are UI placeholders.
-- **SEISMOS is a simulation**, not a connection to a real seismic network.
+- **Drills by default.** Live alerts need `LIVE_ALERTS=enabled` and a venue file you have checked. The bundled venue file is an example.
+- **One crowd camera feeds the relay.** The attendee crowd level covers only the area in `telemetry.coverage`, not the whole venue. Counts are not calibrated against ground truth yet; treat them as a guide.
+- **Receipt counts live in memory.** Incidents and the audit log survive a relay restart; who received what does not.
+- **Not load tested.** The relay has not been tested with hundreds of screens at once.
+- **Two places manage cameras.** The heatmap engine (port 8000) and the control room (port 5002) each have their own cameras and counts. The relay reads only the heatmap engine. The standalone frontend in `Crowd-density_Heatmap/frontend` is a developer tool and not part of the pilot.
+- **Placeholders:** billboard adverts are sample content; Make Call, Send SMS and Flood detection do nothing yet.
+- **SEISMOS is a simulation** and only starts drills.
 - Hospital lookup and reverse geocoding call public OpenStreetMap services (Overpass, Nominatim) and need internet access.
 
 ---
