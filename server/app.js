@@ -76,7 +76,12 @@ function createRelay({ venue, auth, store, crowd = null, logger = defaultLogger,
 
   // Signing out revokes the token on the relay and drops any socket still using it.
   relay.post('/auth/logout', requireOperator, (req, res) => {
-    auth.revoke(req.token);
+    try {
+      auth.revoke(req.token);
+    } catch (err) {
+      logger.alert('Sign-out not saved', err.message);
+      return res.status(500).json({ error: 'logout_not_saved' });
+    }
     for (const socket of io.sockets.sockets.values()) {
       if (socket.data.jti === req.operator.jti) socket.disconnect(true);
     }
@@ -95,15 +100,19 @@ function createRelay({ venue, auth, store, crowd = null, logger = defaultLogger,
   });
 
   // Camera bridges or edge nodes can push counts here instead of being polled.
+  // Only one feed is authoritative; with CROWDVISION_URL set the relay polls and push is refused.
   relay.post('/telemetry', (req, res) => {
     if (!crowd) return res.status(404).json({ error: 'telemetry_not_enabled' });
     if (!auth.checkTelemetryKey(req.headers['x-telemetry-key'])) return res.status(401).json({ error: 'unauthorized' });
-    const { count, capturedAt, cameraId } = req.body || {};
+    if (crowd.authority !== 'push') return res.status(409).json({ error: `${crowd.authority}_is_authoritative` });
+    const { count, capturedAt, cameraId, sourceKind } = req.body || {};
+    // The bridge must say what produced the count; a missing kind is never assumed to be a live camera.
+    if (!['camera', 'recording'].includes(sourceKind)) return res.status(400).json({ error: 'sourceKind must be camera or recording' });
     try {
       const accepted = crowd.update({
         count,
         capturedAt: typeof capturedAt === 'string' ? Date.parse(capturedAt) : capturedAt,
-        source: { kind: 'camera', cameraId },
+        source: { kind: sourceKind, cameraId },
       });
       if (accepted) sockets.emitCrowd();
       res.status(accepted ? 202 : 409).json({ accepted });

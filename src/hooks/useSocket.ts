@@ -17,6 +17,8 @@ export interface CrowdState {
   capturedAt: string | null;
   ageSeconds: number | null;
   staleAfterSeconds: number;
+  /** Why there is no current reading, e.g. engine_unreachable or camera_capture_lost. */
+  reason?: string;
 }
 export type Hazard = 'OVERCROWDING' | 'EARTHQUAKE' | 'FIRE' | 'GENERAL';
 export type IncidentMode = 'live' | 'drill';

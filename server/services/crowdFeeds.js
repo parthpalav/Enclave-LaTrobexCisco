@@ -3,31 +3,56 @@
  * dashboard can always tell a live camera from a recording or a simulation.
  */
 
+const LIVE_SOURCE_KINDS = ['device', 'network'];
+
+/**
+ * Checks one CrowdVision reading. Every field that decides whether it may be shown as live must be
+ * present and match: camera id, streaming state, source kind and capture time. Returns a reason
+ * when it can not be used.
+ */
+function admitReading(body, cameraId) {
+  if (!body || typeof body !== 'object') return { reason: 'bad_payload' };
+  if (body.camera_id !== cameraId) return { reason: 'wrong_camera' };
+  if (!Number.isInteger(body.people_count) || body.people_count < 0) return { reason: 'bad_count' };
+  if (typeof body.captured_at !== 'number' || !Number.isFinite(body.captured_at)) return { reason: 'no_capture_time' };
+  if (body.state !== 'streaming') return { reason: body.state ? `camera_${body.state}` : 'no_state' };
+  let kind = null;
+  if (LIVE_SOURCE_KINDS.includes(body.source_kind)) kind = 'camera';
+  else if (body.source_kind === 'file') kind = 'recording';
+  else return { reason: 'unknown_source_kind' };
+  return { count: body.people_count, capturedAt: body.captured_at * 1000, kind };
+}
+
 /** Polls CrowdVision for one configured camera. baseUrl includes the API prefix, e.g. http://localhost:8000/api/v1. */
 function startCameraPoll({ baseUrl, cameraId, crowd, logger, intervalMs = 2000, fetchImpl = fetch }) {
   let lastError = null;
   const url = `${baseUrl.replace(/\/$/, '')}/analytics/current?camera_id=${encodeURIComponent(cameraId)}`;
 
+  const fail = (reason) => {
+    crowd.markUnavailable(reason);
+    if (lastError !== reason) logger.warn('Camera feed unavailable', `${cameraId}: ${reason}`);
+    lastError = reason;
+  };
+
   const tick = async () => {
+    let body;
     try {
       const res = await fetchImpl(url, { signal: AbortSignal.timeout(intervalMs) });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const body = await res.json();
-      if (!Number.isInteger(body.people_count) || typeof body.timestamp !== 'number') throw new Error('unexpected payload');
-      // A camera that is not streaming has nothing current to say, even if it still holds an old frame.
-      if (body.state && body.state !== 'streaming') throw new Error(`camera ${body.state}`);
-      crowd.update({
-        count: body.people_count,
-        capturedAt: (typeof body.captured_at === 'number' ? body.captured_at : body.timestamp) * 1000,
-        source: { kind: body.source_kind === 'file' ? 'recording' : 'camera', cameraId },
-      });
-      if (lastError) logger.success('Camera feed back', cameraId);
-      lastError = null;
-    } catch (err) {
-      // Keep the last reading; it turns stale on its own and the screens say so.
-      if (lastError !== err.message) logger.warn('Camera feed unavailable', `${cameraId}: ${err.message}`);
-      lastError = err.message;
+      if (res.status === 404) return fail('camera_not_running');
+      if (!res.ok) return fail(`engine_http_${res.status}`);
+      body = await res.json();
+    } catch {
+      return fail('engine_unreachable');
     }
+    const reading = admitReading(body, cameraId);
+    if (reading.reason) return fail(reading.reason);
+    try {
+      crowd.update({ count: reading.count, capturedAt: reading.capturedAt, source: { kind: reading.kind, cameraId } });
+    } catch (err) {
+      return fail(`rejected: ${err.message}`);
+    }
+    if (lastError) logger.success('Camera feed back', cameraId);
+    lastError = null;
   };
 
   tick();
@@ -48,4 +73,4 @@ function startSimulation({ crowd, venue, intervalMs = 3000 }) {
   return () => clearInterval(timer);
 }
 
-module.exports = { startCameraPoll, startSimulation };
+module.exports = { startCameraPoll, startSimulation, admitReading };
