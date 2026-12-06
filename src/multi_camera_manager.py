@@ -626,6 +626,11 @@ class MultiCameraManager:
 
     def stop_all(self):
         with self.lock:
-            for worker in self.workers.values():
+            workers = list(self.workers.values())
+            for worker in workers:
                 worker.stop()
             self.workers.clear()
+        # Wait so captures are released and no thread is inside OpenCV when the process exits.
+        for worker in workers:
+            if worker.is_alive():
+                worker.join(timeout=5)
