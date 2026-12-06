@@ -23,10 +23,9 @@ optical_flow:
   grid_rows: 20
 
 risk:
-  weight_density: 0.35
+  # Mix of the two motion signals. Local density gates them rather than adding a third weight.
   weight_divergence: 0.45
   weight_counterflow: 0.20
-  divergence_threshold: -0.05
 
 prediction:
   horizons_sec: [30, 60, 120]

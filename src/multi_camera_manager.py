@@ -555,9 +555,11 @@ class MultiCameraManager:
             p_risk = contract.get("risk_score_predicted", {}) if contract else {}
             p_headcounts = contract.get("predicted_headcounts", {}) if contract else {}
 
-            predicted_30s += p_headcounts.get("30s", hc)
-            predicted_60s += p_headcounts.get("60s", hc)
-            predicted_120s += p_headcounts.get("120s", hc)
+            # Forecasts are kept as growth per camera and added to the de-duplicated count below,
+            # so overlapping cameras are not counted twice in the forecast either.
+            predicted_30s += p_headcounts.get("30s", hc) - hc
+            predicted_60s += p_headcounts.get("60s", hc) - hc
+            predicted_120s += p_headcounts.get("120s", hc) - hc
 
             zone = worker.zone
 
@@ -621,7 +623,16 @@ class MultiCameraManager:
         # Non-overlapping zones by definition cannot have the same person simultaneously
         authoritative_camera_id = "global_zone_fusion" if all_avatars else ""
         display_avatars = merge_duplicate_avatars(all_avatars)
-        unique_headcount = len(display_avatars) if display_avatars else sum(c["headcount"] or 0 for c in camera_summaries)
+        # One measure for every camera: its people after cross-camera de-duplication. A camera that
+        # reports a count but no avatars still counts, instead of being dropped once another has avatars.
+        cams_with_avatars = {av.get("camera_id") for av in all_avatars}
+        count_only = sum(
+            c["headcount"] or 0 for c in camera_summaries if c["included"] and c["camera_id"] not in cams_with_avatars
+        )
+        unique_headcount = len(display_avatars) + count_only
+        predicted_30s = max(0, unique_headcount + predicted_30s)
+        predicted_60s = max(0, unique_headcount + predicted_60s)
+        predicted_120s = max(0, unique_headcount + predicted_120s)
 
         # Alarm policy (evaluation only, not validated against labelled footage):
         # a CRITICAL stampede event needs density-gated motion risk, never a bare

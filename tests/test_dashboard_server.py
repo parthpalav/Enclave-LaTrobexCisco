@@ -315,3 +315,20 @@ def test_cleanup_only_removes_cameras_that_are_still_silent():
     assert removed == [silent] and silent.stopped
     assert camera_manager.workers.get("fresh") is fresh and not fresh.stopped
     camera_manager.workers.pop("fresh")
+
+
+def test_global_count_keeps_cameras_without_avatars():
+    """One camera reports avatars, the other only a count: both must be in the total."""
+    with_avatars = FakeWorker(_contract(headcount=2), zone={"slot": "A", "label": "A", "x": 0.0, "y": 0.0, "w": 0.5, "h": 0.5})
+    count_only = _contract(headcount=3)
+    count_only["digital_twin_state"] = {"avatars": []}
+    count_only["predicted_headcounts"] = {"30s": 4, "60s": 5, "120s": 6}
+    without = FakeWorker(count_only, zone={"slot": "B", "label": "B", "x": 0.5, "y": 0.0, "w": 0.5, "h": 0.5})
+    camera_manager.workers.update({"a": with_avatars, "b": without})
+    try:
+        data = camera_manager.get_global_analytics()
+    finally:
+        camera_manager.workers.pop("a")
+        camera_manager.workers.pop("b")
+    assert data["global_headcount"] == 5
+    assert data["predicted_headcounts"]["120s"] == 5 + 3  # only camera b forecasts growth
