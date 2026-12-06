@@ -8,7 +8,26 @@ import cv2
 # Add src to python path so imports resolve correctly
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src")))
 
-from dashboard_server import app, camera_manager
+import time
+
+import multi_camera_manager as mcm
+from dashboard_server import app, camera_manager, jpeg_dimensions
+
+
+@pytest.fixture(autouse=True)
+def isolated_slots(tmp_path, monkeypatch):
+    """Keep slot assignments out of the tracked data/ file and start each test clean."""
+    monkeypatch.setattr(mcm, "_SLOT_REGISTRY_FILE", str(tmp_path / "slots.json"))
+    mcm.CAMERA_ZONES.clear()
+    camera_manager.stop_all()
+    yield
+    camera_manager.stop_all()
+    mcm.CAMERA_ZONES.clear()
+
+
+def _jpeg(w=64, h=48):
+    _, buffer = cv2.imencode('.jpg', np.zeros((h, w, 3), dtype=np.uint8))
+    return buffer.tobytes()
 
 @pytest.fixture
 def client():
@@ -59,7 +78,7 @@ def test_add_camera_endpoint(client):
         "name": "Camera 1 (Main Webcam)",
         "source": "0"
     })
-    assert res.status_code == 200
+    assert res.status_code == 201
     data = res.get_json()
     assert data["camera_id"] == "cam_1"
     assert data["name"] == "Camera 1 (Main Webcam)"
@@ -90,11 +109,136 @@ def test_stream_upload_valid_frame(client):
 
     data = {
         'frame': (io.BytesIO(buffer.tobytes()), 'frame.jpg'),
-        'camera_id': 'cam_1',
+        'camera_id': 'phone_1',
         'device_name': 'Pytest Node'
     }
     res = client.post('/api/stream_upload', data=data, content_type='multipart/form-data')
     assert res.status_code == 200
     data_res = res.get_json()
     assert data_res["success"] is True
-    assert data_res["camera_id"] == "cam_1"
+    assert data_res["camera_id"] == "phone_1"
+    worker = camera_manager.workers["phone_1"]
+    deadline = time.time() + 20
+    while worker.frames_processed == 0 and time.time() < deadline:
+        time.sleep(0.1)
+    assert worker.frames_received == 1
+    assert worker.frames_processed >= 1, "the worker should actually run the pipeline on the frame"
+
+
+def test_upload_rejects_non_jpeg_and_huge_frames(client):
+    _, png = cv2.imencode('.png', np.zeros((10, 10, 3), dtype=np.uint8))
+    res = client.post('/api/stream_upload', data={'frame': (io.BytesIO(png.tobytes()), 'f.png'), 'camera_id': 'p1'},
+                      content_type='multipart/form-data')
+    assert res.status_code == 415
+    assert jpeg_dimensions(_jpeg(64, 48)) == (64, 48)
+    huge = bytearray(_jpeg(64, 48))
+    sof = next(i for i in range(len(huge) - 1) if huge[i] == 0xFF and huge[i + 1] == 0xC0)
+    huge[sof + 5:sof + 9] = (60000).to_bytes(2, "big") + (60000).to_bytes(2, "big")
+    res = client.post('/api/stream_upload', data={'frame': (io.BytesIO(bytes(huge)), 'f.jpg'), 'camera_id': 'p1'},
+                      content_type='multipart/form-data')
+    assert res.status_code == 413
+
+
+def test_push_to_a_network_camera_id_is_a_conflict(client):
+    assert client.post('/api/add_camera', json={"camera_id": "lobby", "name": "Lobby", "source": "rtsp://127.0.0.1:1/x"}).status_code == 201
+    res = client.post('/api/stream_upload', data={'frame': (io.BytesIO(_jpeg()), 'f.jpg'), 'camera_id': 'lobby'},
+                      content_type='multipart/form-data')
+    assert res.status_code == 409
+
+
+def test_add_and_remove_camera_validation(client):
+    bad = client.post('/api/add_camera', json={"camera_id": "x", "name": "<script>", "source": "0"})
+    assert bad.status_code == 400
+    bad = client.post('/api/add_camera', json={"camera_id": "x", "name": "X", "source": "/etc/passwd"})
+    assert bad.status_code == 400
+    assert client.post('/api/remove_camera', json={"camera_id": "nope"}).status_code == 404
+
+
+def test_slots_are_reused_after_devices_leave():
+    for i in range(4):
+        mcm.get_or_assign_zone(f"old_{i}")
+    zone = mcm.get_or_assign_zone("new_phone", active_ids=["old_1", "old_2", "old_3"])
+    assert zone["slot"] == "A"
+    with pytest.raises(ValueError):
+        mcm.get_or_assign_zone("another", active_ids=["new_phone", "old_1", "old_2", "old_3"])
+
+
+class FakeWorker:
+    def __init__(self, contract, live=True, zone=None):
+        self.name = "Fake"
+        self.zone = zone or {"slot": "A", "label": "A", "x": 0.0, "y": 0.0, "w": 0.5, "h": 0.5}
+        self._contract = contract
+        self._live = live
+
+    def get_health(self):
+        return {"status": "LIVE" if self._live else "STALE"}
+
+    def get_latest_data(self):
+        import copy
+        return None, copy.deepcopy(self._contract)
+
+
+def _contract(headcount=2, risk=0.0):
+    return {
+        "headcount": headcount,
+        "risk_score_current": risk,
+        "predicted_headcounts": {"30s": headcount, "60s": headcount, "120s": headcount},
+        "tracks": [],
+        "digital_twin_state": {"avatars": [
+            {"avatar_id": i + 1, "position_twin_xz": [20.0 + 30 * i, 50.0], "velocity_vector": [1.0, 1.0]}
+            for i in range(headcount)
+        ]},
+    }
+
+
+def _manager_with(workers):
+    m = mcm.MultiCameraManager.__new__(mcm.MultiCameraManager)
+    m.lock = mcm.threading.Lock()
+    m.workers = workers
+    return m
+
+
+def test_two_still_people_are_not_a_stampede():
+    data = _manager_with({"cam": FakeWorker(_contract(headcount=2, risk=0.0))}).get_global_analytics()
+    assert data["global_headcount"] == 2
+    assert data["stampede_event"] is None
+    assert data["evaluation_only"] is True
+
+
+def test_motion_risk_raises_the_event():
+    data = _manager_with({"cam": FakeWorker(_contract(headcount=5, risk=0.9))}).get_global_analytics()
+    assert data["stampede_event"] == "STAMPEDE_A"
+
+
+def test_stale_cameras_do_not_count():
+    data = _manager_with({
+        "live": FakeWorker(_contract(headcount=3)),
+        "stale": FakeWorker(_contract(headcount=7, risk=0.9), live=False,
+                            zone={"slot": "B", "label": "B", "x": 0.5, "y": 0.0, "w": 0.5, "h": 0.5}),
+    }).get_global_analytics()
+    assert data["global_headcount"] == 3
+    assert data["stampede_event"] is None
+    assert data["coverage"] == "partial"
+
+
+def test_repeated_reads_do_not_change_results():
+    worker = FakeWorker(_contract(headcount=2))
+    m = _manager_with({"cam": worker})
+    first = m.get_global_analytics()["digital_twin_avatars"]
+    second = m.get_global_analytics()["digital_twin_avatars"]
+    assert [a["velocity_vector"] for a in first] == [a["velocity_vector"] for a in second]
+    assert worker._contract["digital_twin_state"]["avatars"][0]["velocity_vector"] == [1.0, 1.0]
+
+
+def test_people_in_separate_tiles_are_not_merged():
+    a = {"camera_id": "c1", "twin_x": 0.49, "twin_y": 0.2, "zone": {"x": 0.0, "y": 0.0, "w": 0.5, "h": 0.5}}
+    b = {"camera_id": "c2", "twin_x": 0.51, "twin_y": 0.2, "zone": {"x": 0.5, "y": 0.0, "w": 0.5, "h": 0.5}}
+    assert len(mcm.merge_duplicate_avatars([a, b])) == 2
+
+
+def test_first_arrival_after_empty_frame_counts():
+    from config import PredictionConfig, RiskConfig
+    from prediction import CrowdAdvectionPredictor
+    predictor = CrowdAdvectionPredictor(PredictionConfig(), RiskConfig())
+    assert predictor.compute_net_flow_rate([]) == 0.0
+    assert predictor.compute_net_flow_rate([{"track_id": 1}]) > 0

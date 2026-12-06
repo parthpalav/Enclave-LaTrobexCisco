@@ -8,6 +8,37 @@ from flask import Flask, render_template, Response, jsonify, request
 from multi_camera_manager import MultiCameraManager
 
 app = Flask(__name__, template_folder="templates")
+app.config["MAX_CONTENT_LENGTH"] = 2 * 1024 * 1024  # one JPEG frame; Flask answers 413 above this
+
+CAMERA_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
+NAME_RE = re.compile(r"[A-Za-z0-9 _()\-]{1,80}")
+MAX_FRAME_PIXELS = 4096 * 4096
+
+
+def jpeg_dimensions(data: bytes):
+    """Read width and height from the JPEG header without decoding the image."""
+    if data[:2] != b"\xff\xd8":
+        return None
+    i = 2
+    while i + 9 < len(data):
+        if data[i] != 0xFF:
+            i += 1
+            continue
+        marker = data[i + 1]
+        if marker in (0xD8, 0x01, 0xFF) or 0xD0 <= marker <= 0xD7:
+            i += 2 if marker != 0xFF else 1
+            continue
+        if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):
+            h = int.from_bytes(data[i + 5:i + 7], "big")
+            w = int.from_bytes(data[i + 7:i + 9], "big")
+            return w, h
+        i += 2 + int.from_bytes(data[i + 2:i + 4], "big")
+    return None
+
+
+def valid_pull_source(source: str) -> bool:
+    s = str(source).strip()
+    return s.isdigit() or s.lower().startswith(("rtsp://", "rtsps://", "http://", "https://"))
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 config_path = os.path.join(BASE_DIR, "config.yaml")
 camera_manager = MultiCameraManager(config_path)
@@ -51,12 +82,17 @@ def stream_upload():
 
     camera_id = request.form.get('camera_id', 'laptop_2').strip()
     device_name = request.form.get('device_name', '').strip()
-    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", camera_id):
+    if not CAMERA_ID_RE.fullmatch(camera_id):
         return jsonify({"error": "camera_id must contain only letters, numbers, _ or -"}), 400
-    if device_name and not re.fullmatch(r"[A-Za-z0-9 _()\-]{1,80}", device_name):
+    if device_name and not NAME_RE.fullmatch(device_name):
         return jsonify({"error": "device_name contains unsupported characters"}), 400
     file = request.files['frame']
     img_bytes = file.read()
+    dims = jpeg_dimensions(img_bytes)
+    if dims is None:
+        return jsonify({"error": "frame must be a JPEG image"}), 415
+    if dims[0] * dims[1] > MAX_FRAME_PIXELS or 0 in dims:
+        return jsonify({"error": "frame dimensions are out of range"}), 413
 
     # Fast numpy decode
     nparr = np.frombuffer(img_bytes, np.uint8)
@@ -67,9 +103,11 @@ def stream_upload():
         if w > 720:
             scale = 720.0 / float(w)
             frame = cv2.resize(frame, (720, max(1, int(h * scale))), interpolation=cv2.INTER_AREA)
-        accepted = camera_manager.push_laptop_frame(camera_id, frame, name=device_name or None)
-        if not accepted:
+        result = camera_manager.push_laptop_frame(camera_id, frame, name=device_name or None)
+        if result == "full":
             return jsonify({"error": "maximum of four CCTV devices reached", "camera_id": camera_id}), 409
+        if result == "conflict":
+            return jsonify({"error": "this camera id is used by a network camera", "camera_id": camera_id}), 409
         return jsonify({"success": True, "camera_id": camera_id}), 200
 
     return jsonify({"error": "invalid image"}), 400
@@ -102,13 +140,29 @@ def phone_capture():
 
 @app.route('/api/add_camera', methods=['POST'])
 def add_camera():
-    req = request.get_json() or {}
-    cam_id = req.get("camera_id", f"cam_{len(camera_manager.workers) + 1}")
-    name = req.get("name", f"Camera {len(camera_manager.workers) + 1}")
-    source = req.get("source", "0")
+    req = request.get_json(silent=True) or {}
+    cam_id = str(req.get("camera_id") or f"cam_{len(camera_manager.workers) + 1}")
+    name = str(req.get("name") or f"Camera {len(camera_manager.workers) + 1}")
+    source = str(req.get("source", "")).strip()
+    if not CAMERA_ID_RE.fullmatch(cam_id):
+        return jsonify({"success": False, "error": "camera_id must contain only letters, numbers, _ or -"}), 400
+    if not NAME_RE.fullmatch(name):
+        return jsonify({"success": False, "error": "name contains unsupported characters"}), 400
+    if not valid_pull_source(source):
+        return jsonify({"success": False, "error": "source must be a device number or an rtsp/http(s) URL"}), 400
+    if cam_id in camera_manager.workers:
+        return jsonify({"success": False, "error": "a camera with this id is already connected"}), 409
+    if not camera_manager.add_camera(cam_id, name, source):
+        return jsonify({"success": False, "error": "maximum of four CCTV devices reached"}), 409
+    return jsonify({"success": True, "camera_id": cam_id, "name": name}), 201
 
-    success = camera_manager.add_camera(cam_id, name, source)
-    return jsonify({"success": success, "camera_id": cam_id, "name": name, "source": source})
+
+@app.route('/api/remove_camera', methods=['POST'])
+def remove_camera():
+    cam_id = str((request.get_json(silent=True) or {}).get("camera_id", ""))
+    if not camera_manager.remove_camera(cam_id):
+        return jsonify({"success": False, "error": "camera not found"}), 404
+    return jsonify({"success": True, "camera_id": cam_id})
 
 def main():
     parser = argparse.ArgumentParser(description="Central Digital Twin Control Room Dashboard Server")
