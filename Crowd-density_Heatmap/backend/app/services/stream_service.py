@@ -140,7 +140,11 @@ class CameraPipeline:
             target=self._run, name=f"pipeline-{self.camera_id}", daemon=True
         )
         self._thread.start()
-        logger.info("Camera '%s' pipeline started (source=%s)", self.camera_id, self.source)
+        from app.services.camera_service import redact_source
+
+        logger.info(
+            "Camera '%s' pipeline started (source=%s)", self.camera_id, redact_source(self.source)
+        )
 
     def stop(self) -> None:
         self._running.clear()

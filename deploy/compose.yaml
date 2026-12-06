@@ -45,6 +45,7 @@ services:
       YOLO_DEVICE: ${YOLO_DEVICE:-cpu}
       CORS_ORIGINS: https://${SITE_ADDRESS:-localhost}
       REQUIRE_DATABASE: "true"
+      ALLOWED_STREAM_HOSTS: ${ALLOWED_STREAM_HOSTS:-[]}
     volumes:
       - ../data:/app/data:ro   # recorded clips the API may open
     depends_on:

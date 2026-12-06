@@ -682,7 +682,7 @@ Central server environment variables:
 | --- | --- |
 | `OPERATOR_PASSWORD` | Shared operator password (random one printed if unset and no accounts are given) |
 | `OPERATOR_ACCOUNTS` | Named logins instead, `name:password,name:password`; the audit log records who acted |
-| `LIVE_ALERTS=enabled` | Allow live alerts. Off by default (drills only). The relay refuses to start if the venue file is not ready. |
+| `LIVE_ALERTS=enabled` | Allow live alerts. Off by default (drills only). The relay refuses to start unless the venue file is ready and `OPERATOR_ACCOUNTS` and `CROWDSHIELD_SECRET` are set. |
 | `CROWDSHIELD_SECRET` | Signs operator sessions; set it so sessions survive restarts |
 | `TELEMETRY_KEY` | Lets a camera service push counts to `POST /relay/telemetry` |
 | `CROWDVISION_URL`, `CROWD_CAMERA_ID` | Poll one CrowdVision camera for the crowd count (URL includes `/api/v1`) |

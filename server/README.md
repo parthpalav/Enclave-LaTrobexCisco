@@ -30,7 +30,7 @@ npm test
 
 | Variable | Purpose |
 | --- | --- |
-| `OPERATOR_PASSWORD` / `OPERATOR_ACCOUNTS` | Shared password, or named logins `name:password,name:password` |
+| `OPERATOR_PASSWORD` / `OPERATOR_ACCOUNTS` | Shared password (drills only), or named logins `name:password,name:password`. Live alerts need named accounts. Sign-outs are saved in `DATA_DIR`; removing an account ends its sessions at the next restart. |
 | `CROWDSHIELD_SECRET` | Signs session tokens; set it so sessions survive restarts |
 | `LIVE_ALERTS=enabled` | Allow live alerts. Without it the relay runs drills only. With it, the relay will not start unless the venue file passes `liveReadiness` (not an example, help contact, assembly point, a message per hazard). |
 | `VENUE_CONFIG` | Path to the venue file (default `config/venue.json`) |
@@ -69,7 +69,11 @@ Operators connect with `auth: { token }`; screens with `auth: { clientType, audi
 | GET | `/relay/auth/session` | Checks a token |
 | GET | `/relay/venue` | Public venue info, including `liveEnabled` |
 | GET | `/relay/incidents` | Current incidents and recent audit (operators) |
-| POST | `/relay/telemetry` | `{ cameraId, count, capturedAt }` with `X-Telemetry-Key`; 409 if the reading is from another camera or too old |
+| POST | `/relay/telemetry` | `{ cameraId, count, capturedAt, sourceKind: "camera" \| "recording" }` with `X-Telemetry-Key`. Refused (409) while the relay polls CrowdVision, or if the reading is from another camera or too old. |
 | GET | `/relay/health`, `/health` | Health checks |
 
 Receipt counts are kept in memory and reset on restart.
+
+## Crowd telemetry
+
+One feed is authoritative: CrowdVision polling when `CROWDVISION_URL` is set, otherwise push to `/relay/telemetry`, or the simulator with `SIMULATE_CROWD=1`. A polled reading is used only when it names the configured camera, says it is `streaming`, says its source kind (`device` or `network` is live, `file` is a recording) and has a capture time. Otherwise the crowd state turns `unavailable` at once with a `reason` such as `engine_unreachable`, `camera_capture_lost` or `wrong_camera`; operators still see the last count and its age, public screens see none.

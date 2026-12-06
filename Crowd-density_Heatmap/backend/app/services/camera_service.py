@@ -11,6 +11,7 @@ import asyncio
 import threading
 from collections import defaultdict
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from app.core.config import Settings, get_settings
 from app.core.logger import get_logger
@@ -35,6 +36,14 @@ class Superseded(Exception):
     """A newer add, replace or remove for the same camera arrived while this one was waiting."""
 
 
+def redact_source(source: str) -> str:
+    """A source safe to log or show: any user:password in a stream URL is removed."""
+    parts = urlsplit(source)
+    if not parts.netloc or "@" not in parts.netloc:
+        return source
+    return parts._replace(netloc="***@" + parts.netloc.rsplit("@", 1)[1]).geturl()
+
+
 def validate_source(source: str, settings: Settings) -> str:
     """Accept a device index, a network stream URL, or a file inside an approved media root."""
     s = source.strip()
@@ -43,6 +52,10 @@ def validate_source(source: str, settings: Settings) -> str:
     if s.isdigit():
         return s
     if s.lower().startswith(NETWORK_SCHEMES):
+        allowed = {h.lower() for h in settings.allowed_stream_hosts}
+        host = (urlsplit(s).hostname or "").lower()
+        if allowed and host not in allowed:
+            raise InvalidSource(f"Stream host '{host}' is not in ALLOWED_STREAM_HOSTS")
         return s
     if "://" in s:
         raise InvalidSource("Only rtsp, rtsps, http, https and rtmp streams are supported")
