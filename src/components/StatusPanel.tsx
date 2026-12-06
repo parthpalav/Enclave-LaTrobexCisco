@@ -1,21 +1,20 @@
 import React from 'react';
 import { Server, Smartphone, Users, Shield, Maximize2 } from 'lucide-react';
-import type { CrowdStatus } from '../hooks/useSocket';
+import type { CrowdState, CrowdStatus } from '../hooks/useSocket';
+import { describeCrowd } from '../utils/crowd';
 
 interface StatusPanelProps {
   isConnected: boolean;
   connectedDevices: number;
-  crowdCount: number;
+  crowd: CrowdState | null;
   venueCapacity: number;
-  crowdStatus: CrowdStatus;
 }
 
 export const StatusPanel: React.FC<StatusPanelProps> = ({
   isConnected,
   connectedDevices,
-  crowdCount,
+  crowd,
   venueCapacity,
-  crowdStatus,
 }) => {
   const getCrowdStatusBadge = (status: CrowdStatus) => {
     switch (status) {
@@ -58,8 +57,11 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({
     }
   };
 
+  const crowdStatus: CrowdStatus = crowd?.status ?? 'UNKNOWN';
   const statusStyle = getCrowdStatusBadge(crowdStatus);
-  const occupancyPercentage = Math.min(100, Math.round((crowdCount / venueCapacity) * 100));
+  const crowdCount = crowd && crowd.freshness !== 'unavailable' ? crowd.count : null;
+  const occupancyPercentage =
+    crowdCount !== null && venueCapacity > 0 ? Math.min(100, Math.round((crowdCount / venueCapacity) * 100)) : null;
 
   return (
     <footer className="bg-slate-900/90 border-t border-slate-800 px-6 py-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4 shrink-0 shadow-lg">
@@ -107,12 +109,13 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({
           <div>
             <p className="text-xs font-medium text-slate-400">Current Crowd Count</p>
             <p className="text-lg font-extrabold text-slate-100 mt-0.5">
-              {crowdCount}
+              {crowdCount ?? '—'}
             </p>
+            <p className={`text-[10px] ${crowd?.freshness === 'live' ? 'text-slate-500' : 'text-amber-400'}`}>{describeCrowd(crowd)}</p>
           </div>
         </div>
         <div className="text-right">
-          <span className="text-xs font-mono text-slate-400">{occupancyPercentage}%</span>
+          <span className="text-xs font-mono text-slate-400">{occupancyPercentage === null ? '' : `${occupancyPercentage}%`}</span>
         </div>
       </div>
 

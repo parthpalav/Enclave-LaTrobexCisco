@@ -7,7 +7,7 @@ import { EmergencyScreen } from '../components/EmergencyScreen';
 export const AttendeeDisplay: React.FC = () => {
   const [params] = useSearchParams();
   const audience = params.get('audience') === 'drill' ? 'drill' : 'live';
-  const { isConnected, venue, crowdCount, crowdStatus, activeIncident, reportRendered } = useSocket({
+  const { isConnected, venue, crowd, activeIncident, reportRendered } = useSocket({
     clientType: 'attendee',
     audience,
   });
@@ -21,8 +21,7 @@ export const AttendeeDisplay: React.FC = () => {
       isConnected={isConnected}
       venueName={venue?.name}
       isDrillAudience={audience === 'drill'}
-      crowdCount={crowdCount}
-      crowdStatus={crowdStatus}
+      crowd={crowd}
     />
   );
 };
