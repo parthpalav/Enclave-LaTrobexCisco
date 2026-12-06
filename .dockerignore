@@ -11,6 +11,13 @@ server/data
 .github
 .claude
 docs
-*.pt
+**/*.pt
+**/*.mp4
+**/*.avi
+**/*.mov
+**/*.csv
+**/*.db
+data/camera_tokens.json*
+data/recordings/
 **/.env
 .DS_Store

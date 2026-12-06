@@ -10,8 +10,10 @@ RUN pip install -r requirements.txt
 COPY scripts/fetch_models.sh ./scripts/
 RUN bash scripts/fetch_models.sh /app
 COPY config.yaml ./
-COPY data ./data
+# Only the floor-plan configuration; tokens, footage and exports stay out of the image.
+COPY data/cctv_device_slots.json data/camera_calibrations.json ./data/
 COPY src ./src
+RUN echo "1f47a78bf100391c2a140b7ac73a1caae18c32779be7d310658112f7ac9aa78a  yolov8s.pt" | sha256sum -c -
 RUN useradd -m app && mkdir -p /data && chown -R app /app/data /data
 USER app
 EXPOSE 5002

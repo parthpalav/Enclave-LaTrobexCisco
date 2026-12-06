@@ -40,3 +40,6 @@ data/camera_tokens.json
 
 # Exported people-count logs can hold location data; keep them out of the repository.
 Crowd-density_Heatmap/ieee_*.csv
+
+# People-count exports hold locations; never commit them
+ieee_*.csv
