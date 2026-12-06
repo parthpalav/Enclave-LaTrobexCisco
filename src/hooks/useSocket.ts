@@ -36,6 +36,8 @@ export interface VenueInfo {
   id: string;
   name: string;
   isExample: boolean;
+  /** False until the relay runs with LIVE_ALERTS=enabled and an approved venue file. */
+  liveEnabled: boolean;
   capacity: number;
   assemblyPoints: AssemblyPoint[];
   helpContact: HelpContact | null;

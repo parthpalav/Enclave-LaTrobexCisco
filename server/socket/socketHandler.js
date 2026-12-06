@@ -14,7 +14,7 @@ const reply = (ack, body) => {
  *  - operator: authenticated with a signed token, may raise and clear incidents, sees the device roster.
  *  - display: anonymous and read-only. Joins either the live or the drill audience.
  */
-function initSocketHandler(io, { auth, store, venue, logger, crowd }) {
+function initSocketHandler(io, { auth, store, venue, logger, crowd, liveEnabled = false }) {
   // incidentId -> { revision, byDevice: Map(deviceId -> receipt) }. Only current incidents are kept.
   // shortcut: receipts live in memory; screens re-acknowledge on reconnect, so counts rebuild after a restart.
   const receipts = new Map();
@@ -103,7 +103,7 @@ function initSocketHandler(io, { auth, store, venue, logger, crowd }) {
     socket.join(role === 'operator' ? 'operators' : `audience:${audience}`);
     logger.info('Client connected', `${socket.id} ${role}/${clientType}${actor ? ` (${actor})` : ''} audience=${audience}`);
 
-    socket.emit('session', { role, clientType, audience, venue: publicVenue(venue) });
+    socket.emit('session', { role, clientType, audience, venue: publicVenue(venue, { liveEnabled }) });
     socket.emit('incident-snapshot', visibleIncidents(socket));
     if (crowd) socket.emit('crowd-state', crowd.current());
     if (role === 'operator') {
@@ -128,6 +128,8 @@ function initSocketHandler(io, { auth, store, venue, logger, crowd }) {
       if (!hazard || !mode) return reply(ack, { ok: false, error: 'invalid_request' });
       // Simulator events can only ever become drills, whatever the client asks for.
       if (source === 'seismos-drill' && mode !== 'drill') return reply(ack, { ok: false, error: 'simulator_must_be_drill' });
+      // Live alerts need LIVE_ALERTS=enabled and a venue that passed liveReadiness at startup.
+      if (mode === 'live' && !liveEnabled) return reply(ack, { ok: false, error: 'live_disabled' });
 
       const requestId = typeof data.requestId === 'string' ? data.requestId.slice(0, 80) : null;
       const replaces = typeof data.replaces === 'string' ? data.replaces : null;

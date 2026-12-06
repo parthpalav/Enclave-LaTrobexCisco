@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { AlertOctagon, X } from 'lucide-react';
 import type { Hazard, IncidentMode } from '../hooks/useSocket';
 
@@ -6,6 +6,7 @@ interface ConfirmationModalProps {
   isOpen: boolean;
   onCancel: () => void;
   onConfirm: (hazard: Hazard, mode: IncidentMode) => void;
+  liveEnabled: boolean;
 }
 
 const HAZARD_LABELS: Record<Hazard, string> = {
@@ -15,9 +16,14 @@ const HAZARD_LABELS: Record<Hazard, string> = {
   GENERAL: 'General emergency',
 };
 
-export const ConfirmationModal: React.FC<ConfirmationModalProps> = ({ isOpen, onCancel, onConfirm }) => {
+export const ConfirmationModal: React.FC<ConfirmationModalProps> = ({ isOpen, onCancel, onConfirm, liveEnabled }) => {
   const [hazard, setHazard] = useState<Hazard>('OVERCROWDING');
   const [mode, setMode] = useState<IncidentMode>('drill');
+
+  // Every new action starts as a drill, so a live choice is never carried over by accident.
+  useEffect(() => {
+    if (isOpen) setMode('drill');
+  }, [isOpen]);
 
   if (!isOpen) return null;
 
@@ -69,20 +75,36 @@ export const ConfirmationModal: React.FC<ConfirmationModalProps> = ({ isOpen, on
               {(['drill', 'live'] as IncidentMode[]).map((m) => (
                 <label
                   key={m}
-                  className={`cursor-pointer rounded-lg border px-3 py-2 text-sm ${
-                    mode === m
+                  className={`rounded-lg border px-3 py-2 text-sm ${
+                    m === 'live' && !liveEnabled
+                      ? 'cursor-not-allowed border-slate-800 text-slate-600'
+                      : mode === m
                       ? m === 'live'
                         ? 'border-red-500 bg-red-950/60 text-white'
                         : 'border-amber-500 bg-amber-950/50 text-white'
                       : 'border-slate-700 text-slate-300'
                   }`}
                 >
-                  <input type="radio" name="mode" value={m} checked={mode === m} onChange={() => setMode(m)} className="sr-only" />
+                  <input
+                    type="radio"
+                    name="mode"
+                    value={m}
+                    checked={mode === m}
+                    disabled={m === 'live' && !liveEnabled}
+                    onChange={() => setMode(m)}
+                    className="sr-only"
+                  />
                   {m === 'live' ? 'Live: everyone at the venue' : 'Drill: drill screens only'}
                 </label>
               ))}
             </div>
           </fieldset>
+
+          {!liveEnabled && (
+            <p className="text-[11px] text-slate-400">
+              Live alerts are off on this relay. They need <code>LIVE_ALERTS=enabled</code> and an approved venue file.
+            </p>
+          )}
 
           {mode === 'live' && (
             <p className="bg-red-950/40 border border-red-900/50 p-3 rounded-xl text-xs text-red-300">

@@ -20,6 +20,26 @@ function loadVenue(file) {
   return venue;
 }
 
+/**
+ * Reasons this venue may not issue live alerts. Live alerts need a real,
+ * approved venue: not the packaged example, with a callable help contact, an
+ * assembly point and complete wording for every hazard.
+ */
+function liveReadiness(venue) {
+  const problems = [];
+  if (venue.isExample) problems.push('the venue is marked isExample');
+  const contact = venue.helpContact;
+  if (!contact || !contact.label || !/^\+?[0-9][0-9 -]{2,19}$/.test(String(contact.phone || ''))) {
+    problems.push('helpContact needs a label and a dialable phone number');
+  }
+  if (!venue.assemblyPoints.length) problems.push('at least one assembly point is required');
+  for (const hazard of HAZARDS) {
+    const m = venue.messages[hazard];
+    if (!m || !m.title || !m.headline || !m.body || !m.speech) problems.push(`messages.${hazard} needs title, headline, body and speech`);
+  }
+  return problems;
+}
+
 /** One canonical message per incident, used by every screen and by speech. */
 function buildMessage(venue, hazard) {
   const text = venue.messages[hazard] || venue.messages.GENERAL;
@@ -32,9 +52,9 @@ function buildMessage(venue, hazard) {
 }
 
 /** Public subset safe to send to any display. */
-function publicVenue(venue) {
+function publicVenue(venue, { liveEnabled = false } = {}) {
   const { id, name, isExample, capacity, assemblyPoints, helpContact } = venue;
-  return { id, name, isExample: Boolean(isExample), capacity, assemblyPoints, helpContact: helpContact || null };
+  return { id, name, isExample: Boolean(isExample), liveEnabled, capacity, assemblyPoints, helpContact: helpContact || null };
 }
 
-module.exports = { HAZARDS, loadVenue, buildMessage, publicVenue };
+module.exports = { HAZARDS, loadVenue, liveReadiness, buildMessage, publicVenue };
