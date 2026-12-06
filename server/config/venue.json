@@ -1,0 +1,49 @@
+{
+  "id": "latrobe-agora",
+  "name": "La Trobe University Agora",
+  "isExample": true,
+  "capacity": 400,
+  "thresholds": { "warning": 0.6, "danger": 0.85 },
+  "telemetry": { "cameraId": "cam-1", "staleAfterSeconds": 10 },
+  "helpContact": { "label": "Venue security", "phone": "000" },
+  "assemblyPoints": [
+    {
+      "id": "north-lawn",
+      "name": "North Lawn assembly area",
+      "latitude": -37.7203,
+      "longitude": 145.0479,
+      "accessible": true,
+      "note": "Step-free path via the Agora east ramp."
+    }
+  ],
+  "messages": {
+    "OVERCROWDING": {
+      "title": "Crowd safety alert",
+      "headline": "Move calmly away from the crowded area",
+      "body": "Walk, do not run. Follow staff directions to the assembly area.",
+      "detail": "Keep exits and emergency corridors clear.",
+      "speech": "Attention please. Crowd safety alert. Walk calmly away from the crowded area and follow staff directions to the assembly area."
+    },
+    "EARTHQUAKE": {
+      "title": "Earthquake warning",
+      "headline": "Drop, cover and hold on",
+      "body": "Stay where you are until the shaking stops. Keep away from glass and anything that could fall.",
+      "detail": "When the shaking stops, follow staff directions to the assembly area.",
+      "speech": "Earthquake warning. Drop, cover and hold on. Stay where you are until the shaking stops, then follow staff directions."
+    },
+    "FIRE": {
+      "title": "Fire evacuation",
+      "headline": "Leave the building by the nearest safe exit",
+      "body": "Do not use lifts. Help others if you can do so safely.",
+      "detail": "Go to the assembly area and wait for further instructions.",
+      "speech": "Fire evacuation. Leave the building by the nearest safe exit. Do not use the lifts."
+    },
+    "GENERAL": {
+      "title": "Emergency alert",
+      "headline": "Follow staff instructions",
+      "body": "Stay calm and listen for further announcements.",
+      "detail": "Keep exits clear.",
+      "speech": "Attention please. Follow staff instructions and stay calm."
+    }
+  }
+}
