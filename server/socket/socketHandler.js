@@ -143,7 +143,7 @@ function initSocketHandler(io, { auth, store, venue, logger, crowd, liveEnabled 
       const requestId = typeof data.requestId === 'string' ? data.requestId.slice(0, 80) : null;
       const replaces = typeof data.replaces === 'string' ? data.replaces : null;
       const result = run('raise', () =>
-        store.raise({ hazard, mode, source, actor, message: buildMessage(venue, hazard), requestId, replaces }),
+        store.raise({ hazard, mode, source, actor, message: buildMessage(venue, hazard), requestId, issuedAt: data.issuedAt, replaces }),
       );
       if (!result.ok) return reply(ack, result);
       if (result.changed) {
@@ -158,7 +158,7 @@ function initSocketHandler(io, { auth, store, venue, logger, crowd, liveEnabled 
       if (role !== 'operator') return reply(ack, { ok: false, error: 'forbidden' });
       if (!sessionValid()) return reply(ack, { ok: false, error: 'session_expired' });
       const requestId = typeof data.requestId === 'string' ? data.requestId.slice(0, 80) : null;
-      const result = run('clear', () => store.clear({ incidentId: data.incidentId, actor, requestId }));
+      const result = run('clear', () => store.clear({ incidentId: data.incidentId, actor, requestId, issuedAt: data.issuedAt }));
       if (!result.ok) return reply(ack, result);
       if (result.changed) {
         broadcast(result.incident);

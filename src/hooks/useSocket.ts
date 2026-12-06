@@ -103,6 +103,8 @@ export interface RaiseOptions {
   source?: Incident['source'];
   /** Reuse the same id when retrying the same action, so the relay applies it at most once. */
   requestId?: string;
+  /** When the action was first issued; retries keep the original time. */
+  issuedAt?: number;
   /** Id of the active incident this one deliberately replaces. */
   replaces?: string;
 }
@@ -224,13 +226,14 @@ export function useSocket({ clientType, audience = 'live', token = null, onUnaut
   }, []);
 
   const raiseIncident = useCallback(
-    (hazard: Hazard, mode: IncidentMode, { source = 'manual', requestId = randomId(), replaces }: RaiseOptions = {}) =>
-      command('incident:raise', { hazard, mode, source, requestId, replaces }),
+    (hazard: Hazard, mode: IncidentMode, { source = 'manual', requestId = randomId(), issuedAt = Date.now(), replaces }: RaiseOptions = {}) =>
+      command('incident:raise', { hazard, mode, source, requestId, issuedAt, replaces }),
     [command],
   );
 
   const clearIncident = useCallback(
-    (incidentId: string, requestId: string = randomId()) => command('incident:clear', { incidentId, requestId }),
+    (incidentId: string, requestId: string = randomId(), issuedAt: number = Date.now()) =>
+      command('incident:clear', { incidentId, requestId, issuedAt }),
     [command],
   );
 

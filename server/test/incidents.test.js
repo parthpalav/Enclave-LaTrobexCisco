@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 
 const { startRelay, emitAck, waitFor, received, auth } = require('./helpers');
+const { IncidentStore } = require('../lib/incidentStore');
 
 test('displays cannot raise or clear incidents', async (t) => {
   const relay = await startRelay();
@@ -275,4 +276,45 @@ test('live alerts are refused unless enabled, and the example venue is never rea
   assert.equal(session.venue.liveEnabled, false);
   assert.deepEqual(await emitAck(op, 'incident:raise', { hazard: 'FIRE', mode: 'live' }), { ok: false, error: 'live_disabled' });
   assert.equal((await emitAck(op, 'incident:raise', { hazard: 'FIRE', mode: 'drill' })).ok, true);
+});
+
+test('a retried no-op never reopens a cleared incident, even after a restart', async (t) => {
+  const first = await startRelay();
+  const op = await first.operator();
+  const raised = (await emitAck(op, 'incident:raise', { hazard: 'FIRE', mode: 'drill', requestId: 'r1' })).incident;
+  // A second operator click for the same hazard is accepted as a no-op; its ack is "lost".
+  const noop = await emitAck(op, 'incident:raise', { hazard: 'FIRE', mode: 'drill', requestId: 'r2' });
+  assert.equal(noop.changed, false);
+  await emitAck(op, 'incident:clear', { incidentId: raised.id, requestId: 'c1' });
+  await first.close();
+
+  const second = await startRelay({ dir: first.dir });
+  t.after(second.close);
+  const op2 = await second.operator();
+  const retry = await emitAck(op2, 'incident:raise', { hazard: 'FIRE', mode: 'drill', requestId: 'r2' });
+  assert.equal(retry.ok, true);
+  assert.equal(retry.changed, false);
+  assert.equal(retry.superseded, true);
+  assert.equal(second.store.current('drill').state, 'cleared');
+  assert.equal(second.store.current('drill').id, raised.id);
+});
+
+test('request ids older than the retention window are refused, never treated as new', () => {
+  const dir = fs.mkdtempSync(require('path').join(require('os').tmpdir(), 'relay-'));
+  let clock = Date.parse('2026-12-07T00:00:00Z');
+  const store = new IncidentStore({ dir, venueId: 'v', now: () => new Date(clock) });
+  const msg = { title: 't' };
+  const a = store.raise({ hazard: 'FIRE', mode: 'drill', actor: 'A', message: msg, requestId: 'a', issuedAt: clock });
+  store.clear({ incidentId: a.incident.id, actor: 'A', requestId: 'c', issuedAt: clock });
+
+  clock += 25 * 60 * 60 * 1000;
+  // A command issued a day ago whose id has aged out must not act now.
+  assert.throws(() => store.raise({ hazard: 'FIRE', mode: 'drill', actor: 'A', message: msg, requestId: 'old', issuedAt: clock - 25 * 3600e3 }), /request_expired/);
+  // Pruning the first ids on the next commit sets a floor; anything issued before it is refused.
+  store.raise({ hazard: 'GENERAL', mode: 'drill', actor: 'A', message: msg, requestId: 'b', issuedAt: clock });
+  assert.equal(store.state.requests.a, undefined);
+  assert.throws(() => store.raise({ hazard: 'FIRE', mode: 'drill', actor: 'A', message: msg, requestId: 'a', issuedAt: clock - 25 * 3600e3 }), /request_expired/);
+  assert.throws(() => store.raise({ hazard: 'FIRE', mode: 'drill', actor: 'A', message: msg, requestId: 'x' }), /invalid_request/);
+  // The same id from a different operator is a different command.
+  assert.throws(() => store.raise({ hazard: 'GENERAL', mode: 'drill', actor: 'B', message: msg, requestId: 'b', issuedAt: clock }), /request_id_reused/);
 });

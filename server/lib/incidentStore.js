@@ -3,7 +3,9 @@ const path = require('path');
 const crypto = require('crypto');
 
 const MODES = ['live', 'drill'];
-const MAX_REMEMBERED_REQUESTS = 500;
+// Every accepted command is remembered for a day, so a delayed retry can never act twice.
+const REQUEST_TTL_MS = 24 * 60 * 60 * 1000;
+const MAX_REMEMBERED_REQUESTS = 5000;
 
 class CommandError extends Error {
   constructor(code, incident = null) {
@@ -39,11 +41,12 @@ class IncidentStore {
         revision: saved.revision || 0,
         current: { live: null, drill: null, ...saved.current },
         requests: saved.requests || {},
+        prunedThrough: saved.prunedThrough || 0,
         outbox: saved.outbox || [],
       };
     } catch (err) {
       if (err.code !== 'ENOENT') throw new Error(`Cannot read incident state ${this.stateFile}: ${err.message}`);
-      return { revision: 0, current: { live: null, drill: null }, requests: {}, outbox: [] };
+      return { revision: 0, current: { live: null, drill: null }, requests: {}, prunedThrough: 0, outbox: [] };
     }
   }
 
@@ -53,15 +56,26 @@ class IncidentStore {
     fs.renameSync(tmp, this.stateFile);
   }
 
-  /** Applies change() to a copy, writes it, then swaps it in. Throws without changing anything on failure. */
+  /**
+   * Applies change() to a copy, writes it, then swaps it in. Throws without changing anything on failure.
+   * A no-op (changed: false) still records its request id, so a later retry gets the same answer.
+   */
   _commit(change) {
     const next = structuredClone(this.state);
-    const { incident, audit, requestId, fingerprint } = change(next);
-    next.current[incident.mode] = incident;
-    if (requestId) next.requests[requestId] = { fingerprint, incident };
+    const { incident, audit, requestId, fingerprint, changed = true } = change(next);
+    const nowMs = this.now().getTime();
+    if (changed) {
+      next.current[incident.mode] = incident;
+      next.outbox.push({ at: new Date(nowMs).toISOString(), venueId: this.venueId, incidentId: incident.id, revision: incident.revision, ...audit });
+    }
+    if (requestId) next.requests[requestId] = { fingerprint, incident, changed, at: nowMs };
     const keys = Object.keys(next.requests);
-    for (const key of keys.slice(0, Math.max(0, keys.length - MAX_REMEMBERED_REQUESTS))) delete next.requests[key];
-    next.outbox.push({ at: this.now().toISOString(), venueId: this.venueId, incidentId: incident.id, revision: incident.revision, ...audit });
+    keys.forEach((key, i) => {
+      const entry = next.requests[key];
+      if ((entry.at || 0) >= nowMs - REQUEST_TTL_MS && i >= keys.length - MAX_REMEMBERED_REQUESTS) return;
+      next.prunedThrough = Math.max(next.prunedThrough || 0, entry.at || 0);
+      delete next.requests[key];
+    });
 
     this._write(next);
     this.state = next;
@@ -98,10 +112,19 @@ class IncidentStore {
     return MODES.map((m) => this.state.current[m]).find((i) => i && i.id === incidentId) || null;
   }
 
-  /** The committed outcome of an earlier attempt with this request id, whatever has happened since. */
-  _repeat(requestId, fingerprint) {
-    const prior = requestId && this.state.requests[requestId];
-    if (!prior) return null;
+  /**
+   * The committed outcome of an earlier attempt with this request id, whatever has happened since.
+   * An id we no longer remember is refused rather than treated as new, so it can never act twice.
+   */
+  _repeat(requestId, fingerprint, issuedAt) {
+    if (!requestId) return null;
+    const prior = this.state.requests[requestId];
+    if (!prior) {
+      if (!Number.isFinite(issuedAt)) throw new CommandError('invalid_request');
+      const nowMs = this.now().getTime();
+      if (issuedAt < nowMs - REQUEST_TTL_MS || issuedAt <= this.state.prunedThrough) throw new CommandError('request_expired');
+      return null;
+    }
     if (prior.fingerprint !== fingerprint) throw new CommandError('request_id_reused');
     const now = this.findById(prior.incident.id);
     return { incident: prior.incident, changed: false, superseded: !now || now.revision !== prior.incident.revision };
@@ -112,15 +135,15 @@ class IncidentStore {
    * same mode needs replaces=<active id>, so a delayed retry or a second
    * operator can never silently replace a newer alert.
    */
-  raise({ hazard, mode, source, actor, message, requestId = null, replaces = null }) {
+  raise({ hazard, mode, source, actor, message, requestId = null, issuedAt, replaces = null }) {
     if (!MODES.includes(mode)) throw new Error(`unknown mode ${mode}`);
-    const fingerprint = `raise:${mode}:${hazard}:${replaces || ''}`;
-    const repeat = this._repeat(requestId, fingerprint);
+    const fingerprint = `raise:${actor}:${mode}:${hazard}:${replaces || ''}`;
+    const repeat = this._repeat(requestId, fingerprint, issuedAt);
     if (repeat) return repeat;
 
     const active = this.current(mode);
     const isActive = active && active.state === 'active';
-    if (isActive && active.hazard === hazard) return { incident: active, changed: false };
+    if (isActive && active.hazard === hazard) return this._noop(active, requestId, fingerprint);
     if (isActive && replaces !== active.id) throw new CommandError('active_incident_exists', active);
     if (!isActive && replaces) throw new CommandError('nothing_to_replace', active);
 
@@ -145,14 +168,20 @@ class IncidentStore {
     return { incident, changed: true };
   }
 
-  clear({ incidentId, actor, requestId = null }) {
-    const fingerprint = `clear:${incidentId}`;
-    const repeat = this._repeat(requestId, fingerprint);
+  /** An accepted command that changes nothing. Its request id is still saved, so a retry stays a no-op. */
+  _noop(incident, requestId, fingerprint) {
+    if (requestId) this._commit(() => ({ incident, requestId, fingerprint, changed: false }));
+    return { incident, changed: false };
+  }
+
+  clear({ incidentId, actor, requestId = null, issuedAt }) {
+    const fingerprint = `clear:${actor}:${incidentId}`;
+    const repeat = this._repeat(requestId, fingerprint, issuedAt);
     if (repeat) return repeat;
 
     const incident = this.findById(incidentId);
     if (!incident) throw new CommandError('not_found');
-    if (incident.state === 'cleared') return { incident, changed: false };
+    if (incident.state === 'cleared') return this._noop(incident, requestId, fingerprint);
 
     const cleared = this._commit((next) => ({
       incident: { ...incident, state: 'cleared', revision: ++next.revision, clearedBy: actor, clearedAt: this.now().toISOString() },

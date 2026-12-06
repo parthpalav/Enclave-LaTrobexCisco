@@ -44,7 +44,7 @@ npm test
 
 - One active incident per mode (`live`, `drill`). Live screens never see drills.
 - A change is applied to a copy, written to a temp file and renamed, then broadcast. If the write fails nothing changes.
-- Each raise carries a `requestId`. A retry with the same id returns the first result; reusing an id for a different command fails with `request_id_reused`.
+- Each command carries a `requestId` and the time it was first issued (`issuedAt`, ms). The outcome of every accepted command, no-ops included, is saved in the same write for 24 hours. A retry returns that outcome; a different command or operator with the same id gets `request_id_reused`; an id older than the window gets `request_expired`.
 - Raising a different hazard while one is active needs `replaces: <active id>`, otherwise `active_incident_exists`.
 - Audit entries are written in the same commit and appended to `audit-<venue>.jsonl` afterwards.
 
@@ -54,8 +54,8 @@ Operators connect with `auth: { token }`; screens with `auth: { clientType, audi
 
 | Direction | Event | Payload |
 | --- | --- | --- |
-| operator → relay | `incident:raise` (ack) | `{ hazard, mode, source, requestId, replaces? }` |
-| operator → relay | `incident:clear` (ack) | `{ incidentId, requestId }` |
+| operator → relay | `incident:raise` (ack) | `{ hazard, mode, source, requestId, issuedAt, replaces? }` |
+| operator → relay | `incident:clear` (ack) | `{ incidentId, requestId, issuedAt }` |
 | screen → relay | `incident:receipt` | `{ incidentId, revision, stage: "received" \| "rendered" }` |
 | relay → client | `session`, `incident-snapshot`, `incident`, `crowd-state` | venue, active incidents on connect, changes, crowd level |
 | relay → operators | `devices`, `incident-receipts`, `session-ended` | connected screens, receipt counts, token expired or revoked |

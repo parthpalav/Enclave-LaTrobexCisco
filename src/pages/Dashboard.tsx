@@ -28,6 +28,8 @@ const ERROR_TEXT: Record<string, string> = {
   live_disabled: 'Live alerts are off on this relay. Run a drill, or enable live alerts with an approved venue file.',
   session_expired: 'Your session has ended. Sign in again.',
   request_id_reused: 'That retry did not match the original command. Start the action again.',
+  request_expired: 'That command is too old to apply safely. Check the current state and start again.',
+  invalid_request: 'The relay could not read that command. Reload the dashboard.',
   nothing_to_replace: 'The alert you meant to replace has already ended. Raise the new alert again.',
 };
 
@@ -80,7 +82,8 @@ const OperatorConsole: React.FC<OperatorConsoleProps> = ({ token, onSignOut }) =
   const [isPublicMovementOpen, setIsPublicMovementOpen] = useState(false);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
-  const pendingRef = useRef<{ key: string; requestId: string } | null>(null);
+  // One pending command per action, so an answer for one action never resets another.
+  const pendingRef = useRef(new Map<string, { requestId: string; issuedAt: number }>());
   const spokenRef = useRef<string | null>(null);
 
   const active = (['live', 'drill'] as IncidentMode[])
@@ -104,11 +107,11 @@ const OperatorConsole: React.FC<OperatorConsoleProps> = ({ token, onSignOut }) =
 
   /** Same action, same request id until the relay gives a definite answer. */
   const attempt = useCallback(
-    async (key: string, send: (requestId: string) => Promise<CommandResult>) => {
-      const requestId = pendingRef.current?.key === key ? pendingRef.current.requestId : randomId();
-      pendingRef.current = { key, requestId };
-      const result = await send(requestId);
-      if (!RETRYABLE.has(result.error || '')) pendingRef.current = null;
+    async (key: string, send: (requestId: string, issuedAt: number) => Promise<CommandResult>) => {
+      const pending = pendingRef.current.get(key) || { requestId: randomId(), issuedAt: Date.now() };
+      pendingRef.current.set(key, pending);
+      const result = await send(pending.requestId, pending.issuedAt);
+      if (!RETRYABLE.has(result.error || '')) pendingRef.current.delete(key);
       if (result.error === 'session_expired') onSignOut('Your session has ended. Sign in again.');
       return result;
     },
@@ -144,8 +147,8 @@ const OperatorConsole: React.FC<OperatorConsoleProps> = ({ token, onSignOut }) =
 
   const handleConfirm = async (hazard: Hazard, mode: IncidentMode, replaces?: string) => {
     setIsModalOpen(false);
-    const result = await attempt(`raise:${mode}:${hazard}:${replaces || ''}`, (requestId) =>
-      raiseIncident(hazard, mode, { requestId, replaces }),
+    const result = await attempt(`raise:${mode}:${hazard}:${replaces || ''}`, (requestId, issuedAt) =>
+      raiseIncident(hazard, mode, { requestId, issuedAt, replaces }),
     );
     if (result.error === 'active_incident_exists' && result.incident) {
       const current = result.incident;
@@ -159,7 +162,9 @@ const OperatorConsole: React.FC<OperatorConsoleProps> = ({ token, onSignOut }) =
   };
 
   const handleClear = async (incident: Incident) => {
-    const result = await attempt(`clear:${incident.id}`, (requestId) => clearIncident(incident.id, requestId));
+    const result = await attempt(`clear:${incident.id}`, (requestId, issuedAt) =>
+      clearIncident(incident.id, requestId, issuedAt),
+    );
     report(result, incident.mode === 'live' ? 'Live alert cleared.' : 'Drill ended.');
   };
 
