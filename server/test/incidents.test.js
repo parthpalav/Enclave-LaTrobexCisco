@@ -81,7 +81,7 @@ test('a failed save changes nothing, broadcasts nothing, and the retry works', a
   const display = await relay.client({ clientType: 'attendee' });
   const op = await relay.operator();
 
-  for (const method of ['writeFileSync', 'renameSync']) {
+  for (const method of ['fsyncSync', 'renameSync']) {
     const mock = t.mock.method(fs, method, () => {
       throw new Error('disk full');
     });
@@ -407,4 +407,75 @@ test('live readiness checks assembly point ids, coordinates and step-free access
   assert.match(problems, /used twice/);
   assert.match(problems, /accessible: true\/false/);
   assert.match(problems, /step-free/);
+});
+
+test('a temp file left by a crash mid-write does not affect the saved state', async (t) => {
+  const first = await startRelay();
+  const op = await first.operator();
+  const raised = await emitAck(op, 'incident:raise', { hazard: 'FIRE', mode: 'live', requestId: 'a' });
+  await first.close();
+  fs.writeFileSync(`${first.store.stateFile}.tmp`, '{"revision": 99, "current": {"li');
+
+  const second = await startRelay({ dir: first.dir });
+  t.after(second.close);
+  assert.equal(second.store.current('live').id, raised.incident.id);
+  const op2 = await second.operator();
+  const cleared = await emitAck(op2, 'incident:clear', { incidentId: raised.incident.id, requestId: 'b' });
+  assert.equal(cleared.changed, true);
+  assert.equal(JSON.parse(fs.readFileSync(second.store.stateFile, 'utf8')).current.live.state, 'cleared');
+});
+
+test('a torn audit line is skipped and the next entry starts on its own line', async (t) => {
+  const relay = await startRelay();
+  t.after(relay.close);
+  const op = await relay.operator();
+  await emitAck(op, 'incident:raise', { hazard: 'FIRE', mode: 'live', requestId: 'a' });
+  fs.appendFileSync(relay.store.auditFile, '{"at":"2026-01-01T00:00:00Z","action":"ra');
+  await emitAck(op, 'incident:raise', { hazard: 'FIRE', mode: 'drill', requestId: 'b' });
+  const audit = relay.store.recentAudit();
+  assert.deepEqual(audit.map((e) => e.mode), ['live', 'drill']);
+});
+
+test('health is 503 while state cannot be saved or audit entries are stuck', async (t) => {
+  const relay = await startRelay();
+  t.after(relay.close);
+  const health = () => fetch(`${relay.url}/relay/health`).then(async (r) => ({ status: r.status, body: await r.json() }));
+  assert.equal((await health()).status, 200);
+
+  const op = await relay.operator();
+  const append = t.mock.method(fs, 'appendFileSync', () => {
+    throw new Error('audit disk full');
+  });
+  await emitAck(op, 'incident:raise', { hazard: 'FIRE', mode: 'drill', requestId: 'a' });
+  const stuck = await health();
+  assert.equal(stuck.status, 503);
+  assert.equal(stuck.body.audit.pending, 1);
+  append.mock.restore();
+  assert.equal((await health()).status, 200); // the check retries the append itself
+
+  const sync = t.mock.method(fs, 'fsyncSync', () => {
+    throw new Error('read-only file system');
+  });
+  const broken = await health();
+  sync.mock.restore();
+  assert.equal(broken.status, 503);
+  assert.equal(broken.body.storage.ok, false);
+});
+
+test('the backup script copies state, audit and sign-outs and refuses a corrupt state file', async (t) => {
+  const os = require('os');
+  const path = require('path');
+  const { backup } = require('../scripts/backup');
+  const relay = await startRelay();
+  t.after(relay.close);
+  const op = await relay.operator();
+  await emitAck(op, 'incident:raise', { hazard: 'FIRE', mode: 'drill', requestId: 'a' });
+  const dest = fs.mkdtempSync(path.join(os.tmpdir(), 'backup-'));
+  const out = backup(relay.dir, dest);
+  assert.ok(out.files.some((f) => f.startsWith('incidents-')) && out.files.some((f) => f.startsWith('audit-')));
+  const manifest = JSON.parse(fs.readFileSync(path.join(out.dest, 'manifest.json'), 'utf8'));
+  assert.equal(Object.keys(manifest.files).length, out.files.length);
+
+  fs.writeFileSync(relay.store.stateFile, '{"revision":');
+  assert.throws(() => backup(relay.dir, dest), /JSON/);
 });

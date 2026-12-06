@@ -43,3 +43,6 @@ Crowd-density_Heatmap/ieee_*.csv
 
 # People-count exports hold locations; never commit them
 ieee_*.csv
+
+# Relay backups
+backups/

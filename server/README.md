@@ -15,6 +15,7 @@ server/
 │   ├── crowdState.js       Latest camera reading, freshness and what each audience may see
 │   └── venue.js            Venue file loader and the live-readiness check
 ├── services/crowdFeeds.js  CrowdVision poller and the SIMULATE_CROWD demo feed
+├── scripts/backup.js       Copies state, audit log and sign-outs to a checked, timestamped folder
 ├── config/venue.json       Example venue (marked isExample, so drills only)
 └── test/                   node:test suites, run with npm test
 ```
@@ -44,13 +45,13 @@ npm test
 ## Incidents
 
 - One active incident per mode (`live`, `drill`). Live screens never see drills.
-- A change is applied to a copy, written to a temp file and renamed, then broadcast. If the write fails nothing changes.
+- A change is applied to a copy, written to a temp file, fsynced and renamed (the folder is fsynced too), then broadcast. If the write fails nothing changes. A temp file left by a crash is ignored and overwritten.
 - Each command carries a `requestId` and the time it was first issued (`issuedAt`, ms). The outcome of every accepted command, no-ops included, is saved in the same write for 24 hours. A retry returns that outcome; a different command or operator with the same id gets `request_id_reused`; an id older than the window gets `request_expired`.
 - Raising a different hazard while one is active needs `replaces: <active id>`, otherwise `active_incident_exists`.
 - Each incident freezes the venue wording, assembly point, help contact and `venueRevision` (hash of the venue file) at raise time, so every screen and the speech agree even if the venue file changes.
 - Earthquakes start in phase `shelter` (no routes). An operator moves them to `evacuate` with `incident:phase`, which is a new revision every screen follows.
 - Displays report `received` and `rendered` for every revision, the all-clear included. "Rendered" means the screen drew it, not that someone read it.
-- Audit entries are written in the same commit and appended to `audit-<venue>.jsonl` afterwards.
+- Audit entries are written in the same commit and appended to `audit-<venue>.jsonl` afterwards. A line cut short by a crash is skipped when reading, and the next append starts on a new line.
 
 ## Socket.IO
 
@@ -75,9 +76,14 @@ Operators connect with `auth: { token }`; screens with `auth: { clientType, audi
 | GET | `/relay/venue` | Public venue info, including `liveEnabled` |
 | GET | `/relay/incidents` | Current incidents and recent audit (operators) |
 | POST | `/relay/telemetry` | `{ cameraId, count, capturedAt, sourceKind: "camera" \| "recording" }` with `X-Telemetry-Key`. Refused (409) while the relay polls CrowdVision, or if the reading is from another camera or too old. |
-| GET | `/relay/health`, `/health` | Health checks |
+| GET | `/relay/health` | Readiness: 503 unless the data folder takes a synced write and no audit entries are waiting (it retries them first). Used by the container healthcheck. |
+| GET | `/health` | Liveness only |
 
 Receipt counts are kept in memory and reset on restart.
+
+## Backup
+
+`npm run backup -- <DATA_DIR> <destination>` copies the incident state, audit log and saved sign-outs into `crowdshield-<time>/` with a SHA-256 manifest, after checking each state file parses. It is safe while the relay runs. To restore, stop the relay, copy the files back into `DATA_DIR`, start it and check `/relay/health`. See [`docs/OPERATIONS.md`](../docs/OPERATIONS.md).
 
 ## Crowd telemetry
 
