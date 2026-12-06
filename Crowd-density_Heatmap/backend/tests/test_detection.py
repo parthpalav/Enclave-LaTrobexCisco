@@ -43,3 +43,24 @@ def test_tracking_assigns_ids_when_people_present(detector):
     assert isinstance(dets, list)
     for d in dets:
         assert d.confidence >= 0.0
+
+
+def test_detector_finds_people_in_known_photo(detector):
+    # Ultralytics ships bus.jpg with four clearly visible people.
+    cv2 = pytest.importorskip("cv2")
+    from ultralytics.utils import ASSETS
+
+    frame = cv2.imread(str(ASSETS / "bus.jpg"))
+    assert frame is not None
+    dets = detector.detect(frame)
+    assert 3 <= len(dets) <= 6
+
+
+def test_track_ids_persist_across_identical_frames(detector):
+    cv2 = pytest.importorskip("cv2")
+    from ultralytics.utils import ASSETS
+
+    frame = cv2.imread(str(ASSETS / "bus.jpg"))
+    first = {d.track_id for d in detector.track(frame) if d.track_id is not None}
+    second = {d.track_id for d in detector.track(frame) if d.track_id is not None}
+    assert first and first == second

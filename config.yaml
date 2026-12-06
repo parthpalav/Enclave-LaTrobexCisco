@@ -9,7 +9,7 @@ input:
   source: "data/sample_crowd.mp4"
 
 detection:
-  model_name: "yolov8m.pt"
+  model_name: "yolov8s.pt"
   conf_threshold: 0.15
   classes: [0]  # 0 is 'person' in COCO dataset
   cadence: 1

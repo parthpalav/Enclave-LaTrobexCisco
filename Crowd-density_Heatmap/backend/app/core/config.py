@@ -58,11 +58,11 @@ class Settings(BaseSettings):
     # Detection model (YOLO)
     # ------------------------------------------------------------------ #
     yolo_model: str = Field(
-        default="yolo11m.pt",
-        description="Primary model weights (YOLOv11 Medium for high accuracy).",
+        default="yolov8s.pt",
+        description="Primary model weights. Fetch with scripts/fetch_models.sh (checksum pinned).",
     )
     yolo_fallback_model: str = Field(
-        default="yolov8m.pt",
+        default="yolov8n.pt",
         description="Fallback weights if the primary fails to load.",
     )
     yolo_device: str = Field(
