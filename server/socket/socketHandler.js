@@ -1,5 +1,5 @@
 const { HAZARDS, buildMessage, publicVenue } = require('../lib/venue');
-const { MODES } = require('../lib/incidentStore');
+const { MODES, CommandError } = require('../lib/incidentStore');
 
 const CLIENT_TYPES = ['attendee', 'billboard'];
 const SOURCES = ['manual', 'seismos-drill'];
@@ -15,7 +15,9 @@ const reply = (ack, body) => {
  *  - display: anonymous and read-only. Joins either the live or the drill audience.
  */
 function initSocketHandler(io, { auth, store, venue, logger, crowd }) {
-  const receipts = new Map(); // incidentId -> Map(deviceId -> receipt)
+  // incidentId -> { revision, byDevice: Map(deviceId -> receipt) }. Only current incidents are kept.
+  // shortcut: receipts live in memory; screens re-acknowledge on reconnect, so counts rebuild after a restart.
+  const receipts = new Map();
 
   io.use((socket, next) => {
     const { token, clientType, audience, deviceId } = socket.handshake.auth || {};
@@ -27,6 +29,8 @@ function initSocketHandler(io, { auth, store, venue, logger, crowd }) {
     }
     const isOperator = Boolean(claims);
     socket.data = {
+      token: isOperator ? token : null,
+      jti: isOperator ? claims.jti : null,
       role: isOperator ? 'operator' : 'display',
       actor: isOperator ? claims.name : null,
       clientType: isOperator ? 'operator' : CLIENT_TYPES.includes(clientType) ? clientType : 'attendee',
@@ -50,9 +54,20 @@ function initSocketHandler(io, { auth, store, venue, logger, crowd }) {
     io.to('operators').emit('devices', list);
   }
 
-  function receiptSummary(incidentId) {
-    const byDevice = receipts.get(incidentId) || new Map();
-    const summary = { incidentId, received: 0, rendered: 0, byType: {} };
+  function receiptsFor(incident) {
+    let entry = receipts.get(incident.id);
+    if (!entry || entry.revision !== incident.revision) {
+      entry = { revision: incident.revision, byDevice: new Map() };
+      receipts.set(incident.id, entry);
+    }
+    const currentIds = new Set(MODES.map((m) => store.current(m)).filter(Boolean).map((i) => i.id));
+    for (const id of receipts.keys()) if (!currentIds.has(id)) receipts.delete(id);
+    return entry;
+  }
+
+  function receiptSummary(incident) {
+    const { revision, byDevice } = receiptsFor(incident);
+    const summary = { incidentId: incident.id, revision, state: incident.state, received: 0, rendered: 0, byType: {} };
     for (const r of byDevice.values()) {
       const t = (summary.byType[r.clientType] ||= { received: 0, rendered: 0 });
       if (r.receivedAt) { summary.received += 1; t.received += 1; }
@@ -71,6 +86,18 @@ function initSocketHandler(io, { auth, store, venue, logger, crowd }) {
     return modes.map((m) => snap[m]).filter(Boolean);
   }
 
+  /** Runs a store command and turns its outcome into an acknowledgement. Nothing is broadcast unless it committed. */
+  function run(action, fn) {
+    try {
+      const { incident, changed, superseded } = fn();
+      return { ok: true, changed, incident, ...(superseded ? { superseded: true } : {}) };
+    } catch (err) {
+      if (err instanceof CommandError) return { ok: false, error: err.code, ...(err.incident ? { incident: err.incident } : {}) };
+      logger.alert(`Incident ${action} not saved`, err.message);
+      return { ok: false, error: 'storage_failed' };
+    }
+  }
+
   io.on('connection', (socket) => {
     const { role, clientType, audience, actor } = socket.data;
     socket.join(role === 'operator' ? 'operators' : `audience:${audience}`);
@@ -80,12 +107,21 @@ function initSocketHandler(io, { auth, store, venue, logger, crowd }) {
     socket.emit('incident-snapshot', visibleIncidents(socket));
     if (crowd) socket.emit('crowd-state', crowd.current());
     if (role === 'operator') {
-      for (const incident of visibleIncidents(socket)) socket.emit('incident-receipts', receiptSummary(incident.id));
+      for (const incident of visibleIncidents(socket)) socket.emit('incident-receipts', receiptSummary(incident));
     }
     rosterUpdate();
 
+    // The token is checked again on every command, so an expired or signed-out session cannot keep acting.
+    const sessionValid = () => {
+      if (auth.verify(socket.data.token)) return true;
+      socket.emit('session-ended', { reason: 'expired_or_revoked' });
+      setImmediate(() => socket.disconnect(true));
+      return false;
+    };
+
     socket.on('incident:raise', (data = {}, ack) => {
       if (role !== 'operator') return reply(ack, { ok: false, error: 'forbidden' });
+      if (!sessionValid()) return reply(ack, { ok: false, error: 'session_expired' });
       const hazard = HAZARDS.includes(data.hazard) ? data.hazard : null;
       const mode = MODES.includes(data.mode) ? data.mode : null;
       const source = SOURCES.includes(data.source) ? data.source : 'manual';
@@ -93,56 +129,44 @@ function initSocketHandler(io, { auth, store, venue, logger, crowd }) {
       // Simulator events can only ever become drills, whatever the client asks for.
       if (source === 'seismos-drill' && mode !== 'drill') return reply(ack, { ok: false, error: 'simulator_must_be_drill' });
 
-      let result;
-      try {
-        result = store.raise({
-          hazard,
-          mode,
-          source,
-          actor,
-          message: buildMessage(venue, hazard),
-          requestId: typeof data.requestId === 'string' ? data.requestId.slice(0, 80) : null,
-        });
-      } catch (err) {
-        logger.alert('Incident not saved', err.message);
-        return reply(ack, { ok: false, error: 'storage_failed' });
-      }
+      const requestId = typeof data.requestId === 'string' ? data.requestId.slice(0, 80) : null;
+      const replaces = typeof data.replaces === 'string' ? data.replaces : null;
+      const result = run('raise', () =>
+        store.raise({ hazard, mode, source, actor, message: buildMessage(venue, hazard), requestId, replaces }),
+      );
+      if (!result.ok) return reply(ack, result);
       if (result.changed) {
-        receipts.set(result.incident.id, new Map());
         broadcast(result.incident);
-        io.to('operators').emit('incident-receipts', receiptSummary(result.incident.id));
+        io.to('operators').emit('incident-receipts', receiptSummary(result.incident));
         logger.alert(`${mode === 'drill' ? 'Drill' : 'Live'} incident raised`, `${hazard} by ${actor} (rev ${result.incident.revision})`);
       }
-      reply(ack, { ok: true, changed: result.changed, incident: result.incident });
+      reply(ack, result);
     });
 
     socket.on('incident:clear', (data = {}, ack) => {
       if (role !== 'operator') return reply(ack, { ok: false, error: 'forbidden' });
-      let result;
-      try {
-        result = store.clear({ incidentId: data.incidentId, actor });
-      } catch (err) {
-        logger.alert('Clear not saved', err.message);
-        return reply(ack, { ok: false, error: 'storage_failed' });
-      }
-      if (result.error) return reply(ack, { ok: false, error: result.error });
+      if (!sessionValid()) return reply(ack, { ok: false, error: 'session_expired' });
+      const requestId = typeof data.requestId === 'string' ? data.requestId.slice(0, 80) : null;
+      const result = run('clear', () => store.clear({ incidentId: data.incidentId, actor, requestId }));
+      if (!result.ok) return reply(ack, result);
       if (result.changed) {
         broadcast(result.incident);
+        io.to('operators').emit('incident-receipts', receiptSummary(result.incident));
         logger.success('Incident cleared', `${result.incident.hazard} by ${actor} (rev ${result.incident.revision})`);
       }
-      reply(ack, { ok: true, changed: result.changed, incident: result.incident });
+      reply(ack, result);
     });
 
     socket.on('incident:receipt', (data = {}) => {
       if (role !== 'display' || !RECEIPT_STAGES.includes(data.stage)) return;
       const incident = store.findById(data.incidentId);
-      if (!incident || incident.mode !== audience) return;
-      if (!receipts.has(incident.id)) receipts.set(incident.id, new Map());
-      const byDevice = receipts.get(incident.id);
+      // Receipts count per revision, so the clear needs its own acknowledgement.
+      if (!incident || incident.mode !== audience || incident.revision !== data.revision) return;
+      const { byDevice } = receiptsFor(incident);
       const entry = byDevice.get(socket.data.deviceId) || { clientType };
       entry[data.stage === 'received' ? 'receivedAt' : 'renderedAt'] ||= new Date().toISOString();
       byDevice.set(socket.data.deviceId, entry);
-      io.to('operators').emit('incident-receipts', receiptSummary(incident.id));
+      io.to('operators').emit('incident-receipts', receiptSummary(incident));
     });
 
     socket.on('disconnect', (reason) => {

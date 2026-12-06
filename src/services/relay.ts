@@ -53,8 +53,17 @@ export async function login(name: string, password: string): Promise<LoginResult
     body: JSON.stringify({ name, password }),
   });
   if (res.status === 429) throw new Error('Too many failed attempts. Wait a minute and try again.');
-  if (!res.ok) throw new Error('Wrong password.');
+  if (!res.ok) throw new Error('Wrong name or password.');
   return res.json();
+}
+
+/** Revokes the token on the relay. Best effort: the local token is dropped either way. */
+export async function logout(token: string): Promise<void> {
+  try {
+    await fetch(`${relayBase}/relay/auth/logout`, { method: 'POST', headers: { Authorization: `Bearer ${token}` } });
+  } catch {
+    // Offline: the token still expires on its own.
+  }
 }
 
 export function publicUrl(path: string): string {

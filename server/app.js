@@ -34,11 +34,13 @@ function createRelay({ venue, auth, store, crowd = null, logger = defaultLogger,
     });
   }
 
-  const failures = new Map();
-  const tooManyFailures = (ip) => {
-    const recent = (failures.get(ip) || []).filter((t) => Date.now() - t < LOGIN_WINDOW_MS);
-    failures.set(ip, recent);
-    return recent.length >= LOGIN_MAX_FAILURES;
+  const failures = new Map(); // ip -> recent failure times; only addresses with recent failures are kept
+  const recentFailures = (ip) => (failures.get(ip) || []).filter((t) => Date.now() - t < LOGIN_WINDOW_MS);
+  const recordFailure = (ip) => {
+    if (failures.size > 10_000) {
+      for (const [key, times] of failures) if (!times.some((t) => Date.now() - t < LOGIN_WINDOW_MS)) failures.delete(key);
+    }
+    failures.set(ip, [...recentFailures(ip), Date.now()]);
   };
 
   const requireOperator = (req, res, next) => {
@@ -48,24 +50,37 @@ function createRelay({ venue, auth, store, crowd = null, logger = defaultLogger,
       return res.status(401).json({ error: 'unauthorized' });
     }
     req.operator = claims;
+    req.token = token;
     next();
   };
 
+  let io = null; // created below; routes run only after it exists
   const relay = express.Router();
 
   relay.post('/auth/login', (req, res) => {
     const ip = req.ip;
-    if (tooManyFailures(ip)) return res.status(429).json({ error: 'too_many_attempts' });
+    if (recentFailures(ip).length >= LOGIN_MAX_FAILURES) return res.status(429).json({ error: 'too_many_attempts' });
     const { password, name } = req.body || {};
     const token = auth.login(password, name, venue.id);
     if (!token) {
-      failures.get(ip).push(Date.now());
+      recordFailure(ip);
       logger.warn('Login failed', `from ${ip}`);
       return res.status(401).json({ error: 'invalid_credentials' });
     }
+    failures.delete(ip);
     const claims = auth.verify(token);
-    logger.info('Operator signed in', claims.name);
+    logger.info('Operator signed in', `${claims.name}${claims.shared ? ' (shared password)' : ''}`);
     res.json({ token, name: claims.name, expiresAt: claims.exp });
+  });
+
+  // Signing out revokes the token on the relay and drops any socket still using it.
+  relay.post('/auth/logout', requireOperator, (req, res) => {
+    auth.revoke(req.token);
+    for (const socket of io.sockets.sockets.values()) {
+      if (socket.data.jti === req.operator.jti) socket.disconnect(true);
+    }
+    logger.info('Operator signed out', req.operator.name);
+    res.json({ ok: true });
   });
 
   relay.get('/auth/session', requireOperator, (req, res) => {
@@ -118,7 +133,7 @@ function createRelay({ venue, auth, store, crowd = null, logger = defaultLogger,
   }
 
   const server = http.createServer(app);
-  const io = new Server(server, {
+  io = new Server(server, {
     cors: corsOrigins ? { origin: corsOrigins.includes('*') ? true : corsOrigins } : undefined,
     transports: ['websocket', 'polling'],
   });

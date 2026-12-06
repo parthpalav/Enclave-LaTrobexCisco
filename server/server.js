@@ -3,7 +3,7 @@ const crypto = require('crypto');
 
 const logger = require('./utils/logger');
 const { createRelay } = require('./app');
-const { createAuth } = require('./lib/auth');
+const { createAuth, parseAccounts } = require('./lib/auth');
 const { loadVenue } = require('./lib/venue');
 const { IncidentStore } = require('./lib/incidentStore');
 const { createCrowdState } = require('./lib/crowdState');
@@ -14,8 +14,9 @@ const HOST = process.env.HOST || '0.0.0.0';
 
 const venue = loadVenue(process.env.VENUE_CONFIG || path.join(__dirname, 'config', 'venue.json'));
 
+const accounts = parseAccounts(process.env.OPERATOR_ACCOUNTS);
 let operatorPassword = process.env.OPERATOR_PASSWORD;
-if (!operatorPassword) {
+if (!operatorPassword && !accounts.length) {
   operatorPassword = crypto.randomBytes(6).toString('base64url');
   logger.alert('No OPERATOR_PASSWORD set', `Generated one for this run: ${operatorPassword}`);
 }
@@ -26,6 +27,7 @@ if (!process.env.CROWDSHIELD_SECRET) {
 const auth = createAuth({
   secret: process.env.CROWDSHIELD_SECRET || crypto.randomBytes(32).toString('hex'),
   operatorPassword,
+  accounts,
   telemetryKey: process.env.TELEMETRY_KEY,
 });
 const store = new IncidentStore({ dir: process.env.DATA_DIR || path.join(__dirname, 'data'), venueId: venue.id });
