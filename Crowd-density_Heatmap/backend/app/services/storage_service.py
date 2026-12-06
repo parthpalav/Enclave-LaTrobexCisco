@@ -194,7 +194,7 @@ class StorageService:
             pass
 
     async def drop_cached_latest(self, camera_id: str) -> None:
-        """Forget the cached reading of a camera that was removed, so nothing reports it as current."""
+        """Forget a removed camera's cached reading, so nothing reports it as current."""
         if self._redis is None:
             return
         try:

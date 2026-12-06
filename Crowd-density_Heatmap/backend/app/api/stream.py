@@ -34,7 +34,8 @@ async def latest_heatmap(
 
     latest = pipeline.current_analytics() or {}
     if latest.get("stale", True):
-        raise HTTPException(status.HTTP_409_CONFLICT, f"Camera is {pipeline.snapshot_status()['state']}")
+        state = pipeline.snapshot_status()["state"]
+        raise HTTPException(status.HTTP_409_CONFLICT, f"Camera is {state}")
     b64 = "data:image/jpeg;base64," + base64.b64encode(jpeg).decode("ascii")
     return HeatmapOut(
         camera_id=camera_id,
@@ -46,8 +47,11 @@ async def latest_heatmap(
 
 
 def _mjpeg_generator(manager, pipeline, kind: str, fps: int):
-    """Sends each new frame once. Ends when the camera is removed or replaced, so a viewer reconnects
-    to the current pipeline instead of watching a stopped one."""
+    """Sends each new frame once.
+
+    Ends when the camera is removed or replaced, so a viewer reconnects to the
+    current pipeline instead of watching a stopped one.
+    """
     boundary = b"--frame"
     period = 1.0 / max(1, fps)
     last_ts = None
@@ -57,7 +61,8 @@ def _mjpeg_generator(manager, pipeline, kind: str, fps: int):
         ts = latest.get("timestamp")
         jpeg = None
         if ts != last_ts:
-            jpeg = pipeline.latest_overlay_jpeg() if kind == "overlay" else pipeline.latest_raw_jpeg()
+            overlay = kind == "overlay"
+            jpeg = pipeline.latest_overlay_jpeg() if overlay else pipeline.latest_raw_jpeg()
         if jpeg is not None:
             last_ts = ts
             yield (

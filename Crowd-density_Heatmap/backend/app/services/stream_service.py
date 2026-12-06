@@ -314,7 +314,7 @@ class CameraPipeline:
             return dict(self._latest) if self._latest else None
 
     def current_analytics(self) -> dict | None:
-        """Latest analytics labelled with the camera's state, source kind and whether it is current."""
+        """Latest analytics, labelled with camera state, source kind and whether it is current."""
         latest = self.latest_analytics()
         if not latest:
             return None

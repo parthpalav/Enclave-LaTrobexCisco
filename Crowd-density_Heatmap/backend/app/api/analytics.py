@@ -14,7 +14,9 @@ router = APIRouter(prefix="/analytics", tags=["analytics"])
 @router.get("/current")
 async def current_analytics(
     camera_id: str = Query(..., description="Camera identifier"),
-    fresh: bool = Query(False, description="Only answer with data from a camera that is streaming now"),
+    fresh: bool = Query(
+        False, description="Only answer with data from a camera that is streaming now"
+    ),
     manager: CameraManager = Depends(get_camera_manager),
     storage: StorageService = Depends(get_storage_service),
 ) -> dict:
