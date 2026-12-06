@@ -22,6 +22,12 @@ export function useHeatmapStream(cameraId: string | null): HeatmapStreamState {
 
     let closed = false;
     let timer: ReturnType<typeof setTimeout>;
+    // The server sends a frame or a status at least once a second. Silence means the transport is
+    // stuck even if the socket still looks open, so close it and reconnect.
+    let heardAt = Date.now();
+    const watchdog = setInterval(() => {
+      if (wsRef.current?.readyState === WebSocket.OPEN && Date.now() - heardAt > 5000) wsRef.current.close();
+    }, 1000);
 
     const connect = () => {
       try {
@@ -29,14 +35,25 @@ export function useHeatmapStream(cameraId: string | null): HeatmapStreamState {
         wsRef.current = ws;
 
         ws.onopen = () => {
+          heardAt = Date.now();
           retryRef.current = 1000;
           setState((s) => ({ ...s, connected: true }));
         };
 
         ws.onmessage = (ev) => {
+          heardAt = Date.now();
           try {
-            const msg = JSON.parse(ev.data) as LiveFrame | { error: string } | { type: "status"; status: CameraStatus };
+            const msg = JSON.parse(ev.data) as
+              | LiveFrame
+              | { error: string }
+              | { type: "status"; status: CameraStatus }
+              | { type: "closed"; reason: string };
             if ("error" in msg) return;
+            if ("type" in msg && msg.type === "closed") {
+              // The camera was removed: drop its picture and numbers; the reconnect finds out if it returns.
+              setState({ connected: false });
+              return;
+            }
             if ("type" in msg && msg.type === "status") {
               setState((s) => ({ ...s, connected: true, status: msg.status }));
               return;
@@ -77,6 +94,7 @@ export function useHeatmapStream(cameraId: string | null): HeatmapStreamState {
     return () => {
       closed = true;
       clearTimeout(timer);
+      clearInterval(watchdog);
       wsRef.current?.close();
     };
   }, [cameraId]);

@@ -38,9 +38,7 @@ class Settings(BaseSettings):
     # Application
     # ------------------------------------------------------------------ #
     app_name: str = Field(default="CrowdVision Heatmap Engine")
-    environment: Literal["development", "staging", "production"] = Field(
-        default="development"
-    )
+    environment: Literal["development", "staging", "production"] = Field(default="development")
     debug: bool = Field(default=False)
     api_prefix: str = Field(default="/api/v1")
     host: str = Field(default="0.0.0.0")
@@ -94,9 +92,7 @@ class Settings(BaseSettings):
         default=1000,
         description="Max detections per frame. High cap for dense crowds.",
     )
-    yolo_half_precision: bool = Field(
-        default=False, description="Use FP16 on CUDA for throughput."
-    )
+    yolo_half_precision: bool = Field(default=False, description="Use FP16 on CUDA for throughput.")
 
     # ------------------------------------------------------------------ #
     # Tracking (ByteTrack)
@@ -161,9 +157,7 @@ class Settings(BaseSettings):
     heatmap_grid: bool = Field(
         default=True, description="Draw a faint reference grid (pure mode only)."
     )
-    heatmap_grid_size: int = Field(
-        default=32, description="Grid cell size in pixels."
-    )
+    heatmap_grid_size: int = Field(default=32, description="Grid cell size in pixels.")
     density_high_threshold: float = Field(
         default=0.6,
         ge=0.0,
@@ -214,8 +208,14 @@ class Settings(BaseSettings):
     alert_people_threshold: int = Field(
         default=6, description="People count that triggers a crowd alert."
     )
-    alert_density_threshold: float = Field(
-        default=0.75, ge=0.0, le=1.0, description="Max density that triggers an alert."
+    # Alerts use the people count only. max_density is scaled per frame for
+    # display, so a handful of people can reach 1.0 and it cannot be a threshold.
+
+    replace_ready_seconds: float = Field(
+        default=20.0,
+        gt=0,
+        description="Seconds a replacement camera has to deliver a processed frame before "
+        "the swap is abandoned.",
     )
 
     # ------------------------------------------------------------------ #

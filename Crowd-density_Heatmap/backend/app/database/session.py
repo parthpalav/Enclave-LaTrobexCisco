@@ -44,9 +44,11 @@ async def init_db() -> None:
     """
     # Import models so they register on Base.metadata.
     from app.database import models  # noqa: F401
+    from app.database.migrations import migrate
 
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+        await conn.run_sync(migrate)
 
 
 async def get_session() -> AsyncGenerator[AsyncSession, None]:
