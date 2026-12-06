@@ -21,10 +21,9 @@ class OpticalFlowConfig:
 
 @dataclass
 class RiskConfig:
-    weight_density: float = 0.35
+    # Density gates the motion terms (no crowding, no risk), so it has no weight of its own.
     weight_divergence: float = 0.45
     weight_counterflow: float = 0.20
-    divergence_threshold: float = -0.05
 
 @dataclass
 class PredictionConfig:
@@ -90,10 +89,8 @@ def load_config(config_path: str = "config.yaml") -> PipelineConfig:
 
     if "risk" in data:
         r = data["risk"]
-        cfg.risk.weight_density = r.get("weight_density", cfg.risk.weight_density)
         cfg.risk.weight_divergence = r.get("weight_divergence", cfg.risk.weight_divergence)
         cfg.risk.weight_counterflow = r.get("weight_counterflow", cfg.risk.weight_counterflow)
-        cfg.risk.divergence_threshold = r.get("divergence_threshold", cfg.risk.divergence_threshold)
 
     if "prediction" in data:
         pr = data["prediction"]
