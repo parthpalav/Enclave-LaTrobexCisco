@@ -41,7 +41,9 @@ async function startRelay({ dir = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-'
   return { url, dir, store, relay, client, operator, close };
 }
 
-const emitAck = (socket, event, data) => new Promise((resolve) => socket.emit(event, data, resolve));
+// Commands with a request id carry the time the client first issued them, as the dashboard does.
+const emitAck = (socket, event, data) =>
+  new Promise((resolve) => socket.emit(event, data?.requestId && !('issuedAt' in data) ? { issuedAt: Date.now(), ...data } : data, resolve));
 
 async function waitFor(fn, timeout = 2000) {
   const start = Date.now();

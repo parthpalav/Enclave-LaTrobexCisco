@@ -281,7 +281,7 @@ sequenceDiagram
     S-->>A: incident with state cleared
 ```
 
-If the ack never arrives, the dashboard retries with the same `requestId`, so a retry can not raise a second alert. A different hazard while one is active needs the operator to confirm a replacement. A screen that connects late gets the active incident in `incident-snapshot`.
+If the ack never arrives, the dashboard retries with the same `requestId` and `issuedAt`. The relay saves the outcome of every accepted command, including ones that changed nothing, for 24 hours, so a retry gets the first answer instead of acting again. An older retry is refused with `request_expired`. A different hazard while one is active needs the operator to confirm a replacement. A screen that connects late gets the active incident in `incident-snapshot`.
 
 #### Earthquake simulator (drills only)
 
@@ -702,8 +702,8 @@ Operators connect with a signed token (`auth: { token }`); screens connect with 
 
 | Direction | Event | Payload |
 | --- | --- | --- |
-| operator → server | `incident:raise` (ack) | `{ hazard, mode: "live" \| "drill", source, requestId, replaces? }` |
-| operator → server | `incident:clear` (ack) | `{ incidentId, requestId }` |
+| operator → server | `incident:raise` (ack) | `{ hazard, mode: "live" \| "drill", source, requestId, issuedAt, replaces? }` |
+| operator → server | `incident:clear` (ack) | `{ incidentId, requestId, issuedAt }` |
 | screen → server | `incident:receipt` | `{ incidentId, revision, stage: "received" \| "rendered" }` |
 | server → client | `session` | `{ venue }` (includes `liveEnabled`) |
 | server → client | `incident-snapshot` | active incidents for that audience, sent on every connect |
