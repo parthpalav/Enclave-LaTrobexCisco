@@ -14,9 +14,11 @@ const LOGIN_MAX_FAILURES = 5;
 /**
  * Builds the relay without listening, so tests can start it on a random port.
  */
-function createRelay({ venue, auth, store, crowd = null, logger = defaultLogger, staticDir = null, corsOrigins = null }) {
+function createRelay({ venue, auth, store, crowd = null, logger = defaultLogger, staticDir = null, corsOrigins = null, trustProxy = null }) {
   const app = express();
   app.disable('x-powered-by');
+  // Behind a reverse proxy, use the client address it forwards so login limits apply per client.
+  if (trustProxy) app.set('trust proxy', trustProxy);
   app.use(express.json({ limit: '32kb' }));
 
   if (corsOrigins) {

@@ -1,0 +1,19 @@
+# Flask multi-camera control room (evaluation tool), CPU build.
+FROM python:3.11-slim
+ENV PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1 YOLO_CONFIG_DIR=/tmp/Ultralytics
+RUN apt-get update && apt-get install -y --no-install-recommends libglib2.0-0 libgl1 curl \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+RUN pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+COPY requirements.txt ./
+RUN pip install -r requirements.txt
+COPY scripts/fetch_models.sh ./scripts/
+RUN bash scripts/fetch_models.sh /app
+COPY config.yaml ./
+COPY data ./data
+COPY src ./src
+RUN useradd -m app && chown -R app /app/data
+USER app
+EXPOSE 5002
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s CMD curl -fsS http://localhost:5002/api/analytics || exit 1
+CMD ["python", "src/dashboard_server.py", "--host", "0.0.0.0", "--port", "5002"]

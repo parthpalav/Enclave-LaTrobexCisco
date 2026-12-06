@@ -1,0 +1,16 @@
+**/node_modules
+**/.venv
+**/.venv-test
+**/__pycache__
+**/.pytest_cache
+**/.ruff_cache
+dist
+Crowd-density_Heatmap/frontend/dist
+server/data
+.git
+.github
+.claude
+docs
+*.pt
+**/.env
+.DS_Store

@@ -40,6 +40,7 @@ const { server, io } = createRelay({
   logger,
   corsOrigins,
   staticDir: process.env.STATIC_DIR || null,
+  trustProxy: process.env.TRUST_PROXY || null,
 });
 
 server.listen(PORT, HOST, () => {
