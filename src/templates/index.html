@@ -315,7 +315,7 @@
         <div class="connect-banner">
             <div>
                 <strong>💻 Connect Secondary Laptops to Central Dashboard:</strong><br>
-                Run on secondary laptop: <code style="color: var(--accent-blue); background: #080c14; padding: 2px 8px; border-radius: 4px;" id="cmdNotice">python camera_node.py --server http://<host_ip>:5000</code>
+                Run on secondary laptop: <code style="color: var(--accent-blue); background: #080c14; padding: 2px 8px; border-radius: 4px;" id="cmdNotice">python camera_node.py --server http://&lt;host_ip&gt;:5002</code>
             </div>
             <button class="add-cam-btn" onclick="openAddCameraModal()">+ Add RTSP/IP Camera</button>
         </div>
@@ -398,7 +398,7 @@
         const ctx = canvas.getContext('2d');
         const activeCamIds = new Set();
 
-        document.getElementById('cmdNotice').innerText = `python camera_node.py --server http://${window.location.hostname}:5000`;
+        document.getElementById('cmdNotice').innerText = `python camera_node.py --server ${window.location.origin}${window.location.pathname.replace(/\/$/, '')}`;
 
         function drawRadarGrid(avatars = []) {
             ctx.fillStyle = '#060911';

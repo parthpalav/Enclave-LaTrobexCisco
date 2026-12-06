@@ -468,8 +468,11 @@ Open **four terminals** in the repository root and start one service in each. St
 
 ```bash
 cd server
-npm start
+OPERATOR_PASSWORD='choose-one' CROWDSHIELD_SECRET='long-random-string' \
+CROWDVISION_URL=http://localhost:8000/api/v1 CROWD_CAMERA_ID=cam-1 npm start
 ```
+
+Without `OPERATOR_PASSWORD` the server prints a one-time password. Without `CROWDSHIELD_SECRET` operators are signed out on every restart. Use `SIMULATE_CROWD=1` instead of `CROWDVISION_URL` for a demo without cameras; the screens then label the numbers as simulated.
 
 **Terminal 2: CrowdVision heatmap engine (port 8000)**
 
@@ -509,7 +512,7 @@ curl http://localhost:5002/api/analytics   # JSON with global_headcount, cameras
 | Admin dashboard | http://localhost:5173/ | Event operator |
 | Attendee phone screen | http://localhost:5173/display | Attendees (scan the QR code on the dashboard) |
 | Digital billboard | http://localhost:5173/billboard | Roadside / venue LED screens |
-| Control room | http://localhost:5002/ | Operator (also embedded under **Public Movement**) |
+| Control room | http://localhost:5173/control-room/ (or http://localhost:5002/) | Operator (also embedded under **Public Movement**) |
 | Phone as a camera | http://`<laptop-ip>`:5002/phone | Any phone on the same Wi-Fi |
 | Heatmap API docs | http://localhost:8000/docs | Developers |
 
@@ -666,9 +669,22 @@ The heatmap engine is a standalone microservice that other systems can call. Int
 | `Crowd-density_Heatmap/backend/.env` (copy from `.env.example`) | Heatmap engine: YOLO model and device, heatmap look (`HEATMAP_SIGMA`, `HEATMAP_COLORMAP`, `HEATMAP_MODE`), crowd-level thresholds, max cameras, database and Redis URLs, logging |
 | `data/cctv_device_slots.json` | Which camera ID owns which quarter of the digital-twin floor plan (max 4) |
 | `data/camera_calibrations.json` | Per-camera homography points (camera pixels to floor plan) |
-| `server/services/crowdSimulation.js` | Crowd status thresholds used by the central server: `SAFE` < 40, `WARNING` 40–70, `DANGER` > 70 |
-| `src/multi_camera_manager.py` | `MAX_CCTV_DEVICES = 4`, `STAMPEDE_RISK_THRESHOLD = 0.60`, `STAMPEDE_HEADCOUNT_THRESHOLD = 2` (deliberately low for demos), `STAMPEDE_PREDICTED_INCREASE = 5` |
-| Environment variables | `VITE_SOCKET_URL` overrides the Socket.IO address the web app uses (default `http://<current-host>:5001`). `PORT` and `HOST` change the Node server's bind address. |
+| `server/config/venue.json` (or `VENUE_CONFIG`) | Venue name, capacity, crowd thresholds, telemetry camera and stale time, help contact, assembly points and the message for each hazard. The bundled file is an example and the dashboard says so. |
+| `src/multi_camera_manager.py` | `MAX_CCTV_DEVICES = 4`, `STAMPEDE_RISK_THRESHOLD = 0.60`, `STALE_RESULT_SEC = 3`. The control room is for evaluation: its alerts need motion risk, and stale cameras drop out of totals. |
+
+Central server environment variables:
+
+| Variable | Purpose |
+| --- | --- |
+| `OPERATOR_PASSWORD` | Password for the operator console (random one printed if unset) |
+| `CROWDSHIELD_SECRET` | Signs operator sessions; set it so sessions survive restarts |
+| `TELEMETRY_KEY` | Lets a camera service push counts to `POST /relay/telemetry` |
+| `CROWDVISION_URL`, `CROWD_CAMERA_ID` | Poll one CrowdVision camera for the crowd count (URL includes `/api/v1`) |
+| `SIMULATE_CROWD=1` | Random demo numbers, always labelled simulated |
+| `DATA_DIR` | Where incidents and the audit log are stored (default `server/data`) |
+| `VENUE_CONFIG`, `PORT`, `HOST`, `CORS_ORIGINS`, `STATIC_DIR` | Venue file, bind address, allowed origins, and an optional built dashboard to serve |
+
+Web app: `VITE_SOCKET_URL` and `VITE_CONTROL_ROOM_URL` override the same-origin defaults. In development Vite proxies `/relay` and `/socket.io` to 5001, `/api` to 8000 and `/control-room` to 5002, so every screen uses one origin.
 
 ---
 
@@ -678,17 +694,20 @@ The heatmap engine is a standalone microservice that other systems can call. Int
 
 | Direction | Event | Payload |
 | --- | --- | --- |
-| client → server | `raise-sos` | `{ disasterType, latitude, longitude, timestamp }` |
-| client → server | `clear-sos` | none |
-| client → server | `raise-earthquake` | none |
-| server → all | `sos-alert` | `{ title, message, disasterType, latitude, longitude, timestamp }` |
-| server → all | `clear-alert` | none |
-| server → all | `device-count` | `number` |
-| server → all | `devices-list` | `[{ id, name, connectedAt }]` |
-| server → all | `crowd-count` | `number` |
-| server → all | `crowd-status` | `"SAFE" \| "WARNING" \| "DANGER"` |
+Operators connect with a signed token (`auth: { token }`); screens connect with `auth: { clientType, audience: "live" | "drill", deviceId }`.
 
-HTTP: `GET /` and `GET /health`. More detail in [`server/README.md`](server/README.md).
+| Direction | Event | Payload |
+| --- | --- | --- |
+| operator → server | `incident:raise` (ack) | `{ hazard, mode: "live" \| "drill", source, requestId }` |
+| operator → server | `incident:clear` (ack) | `{ incidentId }` |
+| screen → server | `incident:receipt` | `{ incidentId, stage: "received" \| "rendered" }` |
+| server → client | `session` | `{ venue }` |
+| server → client | `incident-snapshot` | active incidents for that audience, sent on every connect |
+| server → client | `incident` | one incident with its `revision` |
+| server → operators | `devices`, `incident-receipts` | connected screens; received and rendered counts |
+| server → all | `crowd-state` | `{ count, status, freshness, source, ageSeconds }` |
+
+HTTP: `POST /relay/auth/login`, `GET /relay/venue`, `GET /relay/incidents`, `POST /relay/telemetry` (with `X-Telemetry-Key`), `GET /relay/health`, `GET /health`. More detail in [`server/README.md`](server/README.md).
 
 ### Control room: Flask on port 5002
 
@@ -697,8 +716,9 @@ HTTP: `GET /` and `GET /health`. More detail in [`server/README.md`](server/READ
 | GET | `/` | Control-room web page |
 | GET | `/phone`, `/connect_camera` | Browser camera nodes |
 | GET | `/video_feed/<camera_id>` | Annotated MJPEG stream for one camera |
-| POST | `/api/stream_upload` | Push one JPEG frame (`multipart`: `frame`, `camera_id`, `device_name`) |
-| POST | `/api/add_camera` | `{camera_id, name, source}`: open a webcam, RTSP or HTTP source on the server |
+| POST | `/api/stream_upload` | Push one JPEG frame, at most 2 MB and 4096×4096 (`multipart`: `frame`, `camera_id`, `device_name`) |
+| POST | `/api/add_camera` | `{camera_id, name, source}`: open a webcam index, RTSP or HTTP source on the server |
+| POST | `/api/remove_camera` | `{camera_id}`: stop a camera and free its slot |
 | POST | `/api/heartbeat` | `{camera_id}`: keep-alive from camera nodes |
 | GET | `/api/analytics` | Global headcount, max risk, 30/60/120 s forecasts, per-camera health, digital-twin avatars, alerts |
 | GET | `/api/alarm_event` | `STAMPEDE_A` as plain text when a stampede alert is active, otherwise `204 No Content` |
@@ -767,7 +787,7 @@ All three passed when this README was written.
 | Control-room camera is `STALE` or black | macOS has not granted your terminal camera access, or no frames are arriving. Grant camera permission, or stream a video with `camera_node.py`. |
 | `OpenCV: not authorized to capture video` in the Flask log | Same macOS camera-permission issue. The rest of the system keeps working. |
 | *Insecure Context (HTTP)* when starting the webcam from another device | Browsers allow the camera only on `https://` or `localhost`. Run the Flask server with `--https`, or use the laptop itself. |
-| `camera_node.py` cannot connect | Its default `--server` is `http://localhost:5000`. Pass `--server http://<host>:5002`. |
+| `camera_node.py` cannot connect | Pass `--server http://<host>:5002` (or the dashboard URL ending in `/control-room` when proxied). |
 | Camera node gets HTTP 500 / 409 | All four camera slots are taken. Reuse an ID from `data/cctv_device_slots.json` or edit that file. |
 | Port already in use | Find the process with `lsof -iTCP:<port> -sTCP:LISTEN`, then stop it. |
 | First start is slow | Ultralytics and PyTorch are loading, and missing weights are downloading. |
