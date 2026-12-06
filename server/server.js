@@ -4,7 +4,7 @@ const crypto = require('crypto');
 const logger = require('./utils/logger');
 const { createRelay } = require('./app');
 const { createAuth, parseAccounts } = require('./lib/auth');
-const { loadVenue } = require('./lib/venue');
+const { loadVenue, liveReadiness } = require('./lib/venue');
 const { IncidentStore } = require('./lib/incidentStore');
 const { createCrowdState } = require('./lib/crowdState');
 const { startCameraPoll, startSimulation } = require('./services/crowdFeeds');
@@ -13,6 +13,18 @@ const PORT = Number(process.env.PORT) || 5001;
 const HOST = process.env.HOST || '0.0.0.0';
 
 const venue = loadVenue(process.env.VENUE_CONFIG || path.join(__dirname, 'config', 'venue.json'));
+
+// Live alerts are off unless asked for, and asking for them with an unready venue stops the relay.
+const liveEnabled = process.env.LIVE_ALERTS === 'enabled';
+if (liveEnabled) {
+  const problems = liveReadiness(venue);
+  if (problems.length) {
+    console.error(`LIVE_ALERTS=enabled but the venue config is not ready for live alerts:\n - ${problems.join('\n - ')}`);
+    process.exit(1);
+  }
+} else {
+  logger.warn('Live alerts disabled', 'Drills only. Set LIVE_ALERTS=enabled with an approved venue config to allow live alerts.');
+}
 
 const accounts = parseAccounts(process.env.OPERATOR_ACCOUNTS);
 let operatorPassword = process.env.OPERATOR_PASSWORD;
@@ -43,6 +55,7 @@ const { server, io } = createRelay({
   corsOrigins,
   staticDir: process.env.STATIC_DIR || null,
   trustProxy: process.env.TRUST_PROXY || null,
+  liveEnabled,
 });
 
 server.listen(PORT, HOST, () => {

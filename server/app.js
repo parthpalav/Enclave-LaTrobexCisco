@@ -14,7 +14,7 @@ const LOGIN_MAX_FAILURES = 5;
 /**
  * Builds the relay without listening, so tests can start it on a random port.
  */
-function createRelay({ venue, auth, store, crowd = null, logger = defaultLogger, staticDir = null, corsOrigins = null, trustProxy = null }) {
+function createRelay({ venue, auth, store, crowd = null, logger = defaultLogger, staticDir = null, corsOrigins = null, trustProxy = null, liveEnabled = false }) {
   const app = express();
   app.disable('x-powered-by');
   // Behind a reverse proxy, use the client address it forwards so login limits apply per client.
@@ -87,7 +87,7 @@ function createRelay({ venue, auth, store, crowd = null, logger = defaultLogger,
     res.json({ name: req.operator.name, expiresAt: req.operator.exp });
   });
 
-  relay.get('/venue', (req, res) => res.json(publicVenue(venue)));
+  relay.get('/venue', (req, res) => res.json(publicVenue(venue, { liveEnabled })));
 
   relay.get('/incidents', requireOperator, (req, res) => {
     res.json({ current: store.snapshot(), audit: store.recentAudit(100) });
@@ -116,6 +116,7 @@ function createRelay({ venue, auth, store, crowd = null, logger = defaultLogger,
     res.json({
       healthy: true,
       venueId: venue.id,
+      liveAlerts: liveEnabled ? 'enabled' : 'disabled',
       liveIncident: snap.live ? snap.live.state : 'none',
       drillIncident: snap.drill ? snap.drill.state : 'none',
       crowd: crowd ? crowd.current().freshness : 'not_configured',
@@ -137,7 +138,7 @@ function createRelay({ venue, auth, store, crowd = null, logger = defaultLogger,
     cors: corsOrigins ? { origin: corsOrigins.includes('*') ? true : corsOrigins } : undefined,
     transports: ['websocket', 'polling'],
   });
-  initSocketHandler(io, { auth, store, venue, logger, crowd });
+  initSocketHandler(io, { auth, store, venue, logger, crowd, liveEnabled });
 
   // Re-send crowd state on a timer so screens notice when a feed goes stale.
   if (crowd) {

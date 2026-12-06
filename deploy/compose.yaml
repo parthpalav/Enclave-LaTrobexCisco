@@ -24,6 +24,8 @@ services:
     restart: unless-stopped
     environment:
       OPERATOR_PASSWORD: ${OPERATOR_PASSWORD:?set OPERATOR_PASSWORD}
+      OPERATOR_ACCOUNTS: ${OPERATOR_ACCOUNTS:-}
+      LIVE_ALERTS: ${LIVE_ALERTS:-disabled}
       CROWDSHIELD_SECRET: ${CROWDSHIELD_SECRET:?set CROWDSHIELD_SECRET}
       TELEMETRY_KEY: ${TELEMETRY_KEY:-}
       CROWDVISION_URL: http://crowdvision:8000/api/v1

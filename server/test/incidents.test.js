@@ -260,3 +260,19 @@ test('named accounts sign in as themselves and refuse other names', () => {
   clock += 13 * 60 * 60 * 1000;
   assert.equal(timed.verify(token), null);
 });
+
+test('live alerts are refused unless enabled, and the example venue is never ready', async (t) => {
+  const { liveReadiness, loadVenue } = require('../lib/venue');
+  const example = loadVenue(require('path').join(__dirname, '..', 'config', 'venue.json'));
+  assert.ok(liveReadiness(example).some((p) => /isExample/.test(p)));
+  assert.deepEqual(liveReadiness({ ...example, isExample: false }), []);
+  assert.ok(liveReadiness({ ...example, isExample: false, helpContact: { label: 'x', phone: 'call us' } }).length);
+
+  const relay = await startRelay({ liveEnabled: false });
+  t.after(relay.close);
+  const op = await relay.operator();
+  const session = await waitFor(() => received(op, 'session')[0]);
+  assert.equal(session.venue.liveEnabled, false);
+  assert.deepEqual(await emitAck(op, 'incident:raise', { hazard: 'FIRE', mode: 'live' }), { ok: false, error: 'live_disabled' });
+  assert.equal((await emitAck(op, 'incident:raise', { hazard: 'FIRE', mode: 'drill' })).ok, true);
+});
