@@ -29,6 +29,8 @@ function initSocketHandler(io, { auth, store, venue, logger, crowd }) {
     }
     const isOperator = Boolean(claims);
     socket.data = {
+      token: isOperator ? token : null,
+      jti: isOperator ? claims.jti : null,
       role: isOperator ? 'operator' : 'display',
       actor: isOperator ? claims.name : null,
       clientType: isOperator ? 'operator' : CLIENT_TYPES.includes(clientType) ? clientType : 'attendee',
@@ -109,8 +111,17 @@ function initSocketHandler(io, { auth, store, venue, logger, crowd }) {
     }
     rosterUpdate();
 
+    // The token is checked again on every command, so an expired or signed-out session cannot keep acting.
+    const sessionValid = () => {
+      if (auth.verify(socket.data.token)) return true;
+      socket.emit('session-ended', { reason: 'expired_or_revoked' });
+      setImmediate(() => socket.disconnect(true));
+      return false;
+    };
+
     socket.on('incident:raise', (data = {}, ack) => {
       if (role !== 'operator') return reply(ack, { ok: false, error: 'forbidden' });
+      if (!sessionValid()) return reply(ack, { ok: false, error: 'session_expired' });
       const hazard = HAZARDS.includes(data.hazard) ? data.hazard : null;
       const mode = MODES.includes(data.mode) ? data.mode : null;
       const source = SOURCES.includes(data.source) ? data.source : 'manual';
@@ -134,6 +145,7 @@ function initSocketHandler(io, { auth, store, venue, logger, crowd }) {
 
     socket.on('incident:clear', (data = {}, ack) => {
       if (role !== 'operator') return reply(ack, { ok: false, error: 'forbidden' });
+      if (!sessionValid()) return reply(ack, { ok: false, error: 'session_expired' });
       const requestId = typeof data.requestId === 'string' ? data.requestId.slice(0, 80) : null;
       const result = run('clear', () => store.clear({ incidentId: data.incidentId, actor, requestId }));
       if (!result.ok) return reply(ack, result);

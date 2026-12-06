@@ -167,6 +167,10 @@ export function useSocket({ clientType, audience = 'live', token = null, onUnaut
       }
     });
 
+    socket.on('session-ended', () => {
+      socket.disconnect();
+      unauthorizedRef.current?.();
+    });
     socket.on('session', (session: { venue: VenueInfo }) => setVenue(session.venue));
     socket.on('incident-snapshot', (list: Incident[]) => {
       // The snapshot is authoritative: it replaces whatever this screen held before reconnecting.

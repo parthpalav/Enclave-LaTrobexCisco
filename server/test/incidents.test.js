@@ -230,3 +230,33 @@ test('login issues an operator token and locks out repeated failures', async (t)
   assert.equal((await post({ password: 'pw' })).status, 429);
   assert.equal((await fetch(`${relay.url}/relay/incidents`)).status, 401);
 });
+
+test('a signed-out or expired session cannot keep sending commands on an open socket', async (t) => {
+  const relay = await startRelay();
+  t.after(relay.close);
+  const token = auth.login('pw', 'Sam', relay.store.venueId);
+  const op = await relay.client({ token });
+
+  const out = await fetch(`${relay.url}/relay/auth/logout`, { method: 'POST', headers: { Authorization: `Bearer ${token}` } });
+  assert.equal(out.status, 200);
+  await waitFor(() => op.disconnected);
+  assert.equal(auth.verify(token), null);
+  await assert.rejects(relay.client({ token }), /unauthorized/);
+});
+
+test('named accounts sign in as themselves and refuse other names', () => {
+  const { createAuth, parseAccounts } = require('../lib/auth');
+  const named = createAuth({ secret: 's', accounts: parseAccounts('Alice:one,Bob:two') });
+  assert.equal(named.verify(named.login('one', 'alice', 'v')).name, 'Alice');
+  assert.equal(named.verify(named.login('one', 'alice', 'v')).shared, false);
+  assert.equal(named.login('one', 'Bob', 'v'), null);
+  assert.equal(named.login('one', 'Mallory', 'v'), null);
+  assert.throws(() => parseAccounts('nopassword'), /OPERATOR_ACCOUNTS/);
+
+  let clock = 1000;
+  const timed = createAuth({ secret: 's', operatorPassword: 'pw', now: () => clock });
+  const token = timed.login('pw', 'Sam', 'v');
+  assert.equal(timed.verify(token).shared, true);
+  clock += 13 * 60 * 60 * 1000;
+  assert.equal(timed.verify(token), null);
+});

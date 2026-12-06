@@ -15,7 +15,7 @@ import { QRCodePanel } from '../components/QRCodePanel';
 import { BillboardPanel } from '../components/BillboardPanel';
 import { ConnectedDevicesPanel } from '../components/ConnectedDevicesPanel';
 import { OperatorLogin } from '../components/OperatorLogin';
-import { getOperatorToken, randomId, setOperatorToken } from '../services/relay';
+import { getOperatorToken, logout, randomId, setOperatorToken } from '../services/relay';
 import { speakEmergency, stopEmergencySpeech } from '../utils/speech';
 
 const ERROR_TEXT: Record<string, string> = {
@@ -37,6 +37,8 @@ export const Dashboard: React.FC = () => {
   const [notice, setNotice] = useState<string | null>(null);
 
   const signOut = useCallback((message: string | null = null) => {
+    const current = getOperatorToken();
+    if (current && !message) void logout(current);
     setOperatorToken(null);
     setToken(null);
     setNotice(message);
@@ -99,13 +101,17 @@ const OperatorConsole: React.FC<OperatorConsoleProps> = ({ token, onSignOut }) =
   );
 
   /** Same action, same request id until the relay gives a definite answer. */
-  const attempt = useCallback(async (key: string, send: (requestId: string) => Promise<CommandResult>) => {
-    const requestId = pendingRef.current?.key === key ? pendingRef.current.requestId : randomId();
-    pendingRef.current = { key, requestId };
-    const result = await send(requestId);
-    if (!RETRYABLE.has(result.error || '')) pendingRef.current = null;
-    return result;
-  }, []);
+  const attempt = useCallback(
+    async (key: string, send: (requestId: string) => Promise<CommandResult>) => {
+      const requestId = pendingRef.current?.key === key ? pendingRef.current.requestId : randomId();
+      pendingRef.current = { key, requestId };
+      const result = await send(requestId);
+      if (!RETRYABLE.has(result.error || '')) pendingRef.current = null;
+      if (result.error === 'session_expired') onSignOut('Your session has ended. Sign in again.');
+      return result;
+    },
+    [onSignOut],
+  );
 
   // Announce each new alert once, using the same text the screens show.
   useEffect(() => {
