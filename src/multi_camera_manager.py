@@ -1,3 +1,4 @@
+import copy
 import cv2
 import time
 import threading
@@ -79,7 +80,7 @@ MAX_CCTV_DEVICES = 4
 PRIMARY_CAMERA_ID = "cam_1"
 STAMPEDE_RISK_THRESHOLD = 0.60
 STAMPEDE_PREDICTED_INCREASE = 5
-STAMPEDE_HEADCOUNT_THRESHOLD = 2
+STALE_RESULT_SEC = 3.0
 GLOBAL_DUPLICATE_DISTANCE = 0.08
 GLOBAL_REID_THRESHOLD = 0.75
 _DEVICE_SLOTS = [
@@ -127,8 +128,9 @@ def _save_camera_zones() -> None:
 CAMERA_ZONES.update(_load_camera_zones())
 
 
-def get_or_assign_zone(camera_id: str) -> dict:
-    """Returns a stable A-D coverage slot for a camera in this server session."""
+def get_or_assign_zone(camera_id: str, active_ids=()) -> dict:
+    """Returns a stable A-D slot. A returning camera keeps its slot; when all four
+    are taken, the slot of a camera that is no longer connected is reused."""
     if camera_id in CAMERA_ZONES:
         return CAMERA_ZONES[camera_id]
     with _zone_lock:
@@ -136,7 +138,10 @@ def get_or_assign_zone(camera_id: str) -> dict:
             used_slots = {zone["slot"] for zone in CAMERA_ZONES.values()}
             slot = next((item for item in _DEVICE_SLOTS if item["slot"] not in used_slots), None)
             if slot is None:
-                raise ValueError(f"Maximum of {MAX_CCTV_DEVICES} CCTV devices reached")
+                stale = next((cid for cid in CAMERA_ZONES if cid not in set(active_ids)), None)
+                if stale is None:
+                    raise ValueError(f"Maximum of {MAX_CCTV_DEVICES} CCTV devices reached")
+                slot = CAMERA_ZONES.pop(stale)
             CAMERA_ZONES[camera_id] = dict(slot)
             _save_camera_zones()
         return CAMERA_ZONES[camera_id]
@@ -162,7 +167,8 @@ def merge_duplicate_avatars(avatars: List[Dict[str, Any]]) -> List[Dict[str, Any
             distance = float(np.hypot(dx, dy))
             looks_same = cosine_similarity(avatar.get("appearance", []), existing.get("appearance", [])) >= GLOBAL_REID_THRESHOLD
             spatially_same = distance <= GLOBAL_DUPLICATE_DISTANCE
-            if (z1 and z2 and zones_overlap(z1, z2) and looks_same) or spatially_same:
+            # Two cameras can only see the same person where their zones overlap.
+            if z1 and z2 and zones_overlap(z1, z2) and (looks_same or spatially_same):
                 duplicate_of = existing
                 break
         if duplicate_of is not None:
@@ -238,14 +244,14 @@ class CameraWorker(threading.Thread):
     Independent worker thread processing single camera stream.
     Supports: USB webcam, RTSP, HTTP MJPEG, or push_stream (secondary laptop / phone).
     """
-    def __init__(self, camera_id: str, name: str, source: Any, config: PipelineConfig):
+    def __init__(self, camera_id: str, name: str, source: Any, config: PipelineConfig, zone: Optional[dict] = None):
         super().__init__()
         self.camera_id = camera_id
         self.name = name
         self.source = source
         self.config = config
+        self.zone = zone or get_or_assign_zone(camera_id)
         self.pipeline = CrowdFlowPipeline(config)
-        self.zone = get_or_assign_zone(camera_id)
 
         self.running = False
         self.frame_queue = queue.Queue(maxsize=1)
@@ -299,7 +305,11 @@ class CameraWorker(threading.Thread):
                         continue
                 else:
                     if cap is None or not cap.isOpened():
-                        time.sleep(0.1)
+                        # Retry the source instead of sitting on a dead handle forever.
+                        time.sleep(2.0)
+                        if cap is not None:
+                            cap.release()
+                        cap = cv2.VideoCapture(source_input)
                         continue
                     ret, frame = cap.read()
                     if not ret:
@@ -336,8 +346,10 @@ class CameraWorker(threading.Thread):
         print(f"[MultiCam] Worker stopped: '{self.name}'.")
 
     def get_latest_data(self) -> Tuple[Optional[np.ndarray], Dict[str, Any]]:
+        # Deep copy: aggregation rewrites avatar fields, and must never change the
+        # worker's own result (repeated reads used to rescale vectors again and again).
         with self.lock:
-            return self.latest_rendered_frame, self.latest_contract.copy()
+            return self.latest_rendered_frame, copy.deepcopy(self.latest_contract)
 
     def get_stream_frame(self) -> Optional[np.ndarray]:
         with self.lock:
@@ -357,9 +369,13 @@ class CameraWorker(threading.Thread):
     def get_health(self) -> Dict[str, Any]:
         """Snapshot transport and inference health for the control-room UI."""
         with self.lock:
-            age = time.time() - self.last_frame_time
+            now = time.time()
+            age = now - self.last_frame_time
+            processed_age = now - self.last_processed_time if self.last_processed_time else None
+            live = age <= STALE_RESULT_SEC and processed_age is not None and processed_age <= STALE_RESULT_SEC
             return {
-                "status": "LIVE" if age <= 3.0 else "STALE",
+                "status": "LIVE" if live else "STALE",
+                "last_processed_age_sec": round(processed_age, 1) if processed_age is not None else None,
                 "last_frame_age_sec": round(age, 1),
                 "input_fps": self._rate(self.frame_arrival_times),
                 "processing_fps": self._rate(self.frame_processed_times),
@@ -387,7 +403,8 @@ class MultiCameraManager:
         self._cleanup_thread = threading.Thread(target=self._cleanup_stale_workers, daemon=True)
         self._cleanup_thread.start()
 
-    STALE_TIMEOUT_SEC = 10.0   # seconds of silence before removing a push-stream device
+    STALE_TIMEOUT_SEC = 10.0        # silence before removing a push-stream device
+    PULL_STALE_TIMEOUT_SEC = 60.0   # a pull source that never recovers is dropped too
 
     def _cleanup_stale_workers(self):
         """Runs every 5s. Removes push-stream workers that haven't sent a frame recently."""
@@ -397,12 +414,11 @@ class MultiCameraManager:
             to_remove = []
             with self.lock:
                 for cam_id, worker in self.workers.items():
-                    if worker.is_push_stream:
-                        silent_for = now - worker.last_frame_time
-                        if silent_for > self.STALE_TIMEOUT_SEC:
-                            to_remove.append(cam_id)
+                    limit = self.STALE_TIMEOUT_SEC if worker.is_push_stream else self.PULL_STALE_TIMEOUT_SEC
+                    if now - worker.last_frame_time > limit:
+                        to_remove.append(cam_id)
             for cam_id in to_remove:
-                print(f"[MultiCam] Device '{cam_id}' timed out ({self.STALE_TIMEOUT_SEC}s silence). Removing.")
+                print(f"[MultiCam] Device '{cam_id}' went silent. Removing.")
                 self.remove_camera(cam_id)
 
     def _add_camera_nolock(self, camera_id: str, name: str, source: Any) -> bool:
@@ -412,9 +428,13 @@ class MultiCameraManager:
         if len(self.workers) >= MAX_CCTV_DEVICES:
             print(f"[MultiCam] Rejecting '{camera_id}': maximum of {MAX_CCTV_DEVICES} CCTV devices reached.")
             return False
+        try:
+            zone = get_or_assign_zone(camera_id, active_ids=self.workers.keys())
+        except ValueError:
+            return False
         cam_config = load_config(self.config_path)
         cam_config.input_source = str(source)
-        worker = CameraWorker(camera_id, name, source, cam_config)
+        worker = CameraWorker(camera_id, name, source, cam_config, zone=zone)
         self.workers[camera_id] = worker
         worker.start()
         return True
@@ -424,7 +444,7 @@ class MultiCameraManager:
         with self.lock:
             return self._add_camera_nolock(camera_id, name, source)
 
-    def push_laptop_frame(self, camera_id: str, frame: np.ndarray, name: Optional[str] = None) -> bool:
+    def push_laptop_frame(self, camera_id: str, frame: np.ndarray, name: Optional[str] = None) -> str:
         """
         Receives a frame from a secondary laptop or phone stream.
         Fixed: no longer holds self.lock while calling add_camera (deadlock fix).
@@ -445,20 +465,25 @@ class MultiCameraManager:
                 # request was waiting for the manager lock.
                 with self.lock:
                     if camera_id not in self.workers:
-                        return False
+                        return "full"
             print(f"[MultiCam] New push-stream device registered: {display_name} → {CAMERA_ZONES.get(camera_id, {}).get('label','?')}")
 
         with self.lock:
-            if camera_id in self.workers:
-                self.workers[camera_id].push_frame(frame)
-                return True
-        return False
+            worker = self.workers.get(camera_id)
+            if worker is None:
+                return "full"
+            if not worker.is_push_stream:
+                return "conflict"  # this id belongs to a pull camera that never reads pushed frames
+            worker.push_frame(frame)
+            return "ok"
 
-    def remove_camera(self, camera_id: str):
+    def remove_camera(self, camera_id: str) -> bool:
         with self.lock:
             if camera_id in self.workers:
                 self.workers[camera_id].stop()
                 del self.workers[camera_id]
+                return True
+        return False
 
     def get_global_analytics(self) -> Dict[str, Any]:
         max_risk = 0.0
@@ -476,6 +501,15 @@ class MultiCameraManager:
             workers_snapshot = list(self.workers.items())
 
         for cam_id, worker in workers_snapshot:
+            health = worker.get_health()
+            if health["status"] != "LIVE":
+                # Stale results must not feed live totals, risk or forecasts.
+                camera_summaries.append({
+                    "camera_id": cam_id, "name": worker.name, "headcount": None,
+                    "risk_current": None, "risk_30s": None, "zone": worker.zone,
+                    "health": health, "included": False,
+                })
+                continue
             _, contract = worker.get_latest_data()
 
             hc = contract.get("headcount", 0) if contract else 0
@@ -535,7 +569,8 @@ class MultiCameraManager:
                 "risk_current": c_risk,
                 "risk_30s": p_risk.get("30s", 0.0),
                 "zone": zone,
-                "health": worker.get_health(),
+                "health": health,
+                "included": True,
             })
 
         # Update global ID pool — release IDs for people who left all cameras
@@ -551,27 +586,18 @@ class MultiCameraManager:
         # Non-overlapping zones by definition cannot have the same person simultaneously
         authoritative_camera_id = "global_zone_fusion" if all_avatars else ""
         display_avatars = merge_duplicate_avatars(all_avatars)
-        unique_headcount = len(display_avatars) if display_avatars else sum(c["headcount"] for c in camera_summaries)
+        unique_headcount = len(display_avatars) if display_avatars else sum(c["headcount"] or 0 for c in camera_summaries)
 
+        # Alarm policy (evaluation only, not validated against labelled footage):
+        # a CRITICAL stampede event needs density-gated motion risk, never a bare
+        # headcount. Growth forecasts are advisory warnings.
         alerts = []
-        predicted_peak = max(predicted_30s, predicted_60s, predicted_120s)
-        if unique_headcount >= STAMPEDE_HEADCOUNT_THRESHOLD:
-            alerts.append({
-                "level": "CRITICAL",
-                "message": "STAMPEDE_A"
-            })
-        elif predicted_peak >= STAMPEDE_HEADCOUNT_THRESHOLD:
-            alerts.append({
-                "level": "CRITICAL",
-                "message": "STAMPEDE_A"
-            })
         if max_risk > STAMPEDE_RISK_THRESHOLD:
             alerts.append({"level": "CRITICAL", "message": "STAMPEDE_A"})
         if predicted_120s > unique_headcount + STAMPEDE_PREDICTED_INCREASE and unique_headcount > 0:
-            alerts.append({"level": "WARNING", "message": "STAMPEDE_A"})
-        stampede_event = None
-        if alerts:
-            stampede_event = "STAMPEDE_A"
+            alerts.append({"level": "WARNING", "message": "Forecast: crowd growing"})
+        stampede_event = "STAMPEDE_A" if any(a["level"] == "CRITICAL" for a in alerts) else None
+        included = [c for c in camera_summaries if c["included"]]
 
         return {
             "global_headcount": unique_headcount,
@@ -582,6 +608,9 @@ class MultiCameraManager:
                 "120s": predicted_120s
             },
             "active_cameras_count": len(workers_snapshot),
+            "live_cameras_count": len(included),
+            "coverage": "none" if not included else ("partial" if len(included) < len(workers_snapshot) else "full"),
+            "evaluation_only": True,
             "maximum_cameras": MAX_CCTV_DEVICES,
             "twin_mode": "zone_based_global_floor",
             "headcount_mode": "zone_sum_with_overlap_reid",
@@ -597,6 +626,11 @@ class MultiCameraManager:
 
     def stop_all(self):
         with self.lock:
-            for worker in self.workers.values():
+            workers = list(self.workers.values())
+            for worker in workers:
                 worker.stop()
             self.workers.clear()
+        # Wait so captures are released and no thread is inside OpenCV when the process exits.
+        for worker in workers:
+            if worker.is_alive():
+                worker.join(timeout=5)

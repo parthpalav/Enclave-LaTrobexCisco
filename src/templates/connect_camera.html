@@ -155,16 +155,7 @@
                 statusBadge.classList.add('online');
                 toggleBtn.innerText = "Stop Streaming";
 
-                // Register camera on server
-                fetch('/api/add_camera', {
-                    method: 'POST',
-                    headers: {'Content-Type': 'application/json'},
-                    body: JSON.stringify({
-                        camera_id: cameraId,
-                        name: "Secondary Laptop (" + cameraId + ")",
-                        source: "browser_stream:" + cameraId
-                    })
-                });
+                // The first uploaded frame registers this device; no separate call needed.
 
                 // Stream frames over HTTP POST without overlapping uploads.
                 streamInterval = setInterval(sendFrame, 125);
@@ -191,7 +182,7 @@
                 formData.append('camera_id', cameraId);
 
                 try {
-                    await fetch('/api/stream_upload', {
+                    await fetch('api/stream_upload', {
                         method: 'POST',
                         body: formData
                     });

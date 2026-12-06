@@ -155,7 +155,10 @@
     let uploadInFlight = false;
 
     function setStatus(msg, cls='') {
-      statusEl.innerHTML = `<span class="${cls}">${msg}</span>`;
+      const span = document.createElement('span');
+      span.className = cls;
+      span.textContent = msg;
+      statusEl.replaceChildren(span);
     }
 
     async function openCamera() {
@@ -197,7 +200,7 @@
         fd.append('device_name', `Phone CCTV (${camId})`);
 
         try {
-          const resp = await fetch('/api/stream_upload', { method: 'POST', body: fd });
+          const resp = await fetch('api/stream_upload', { method: 'POST', body: fd });
           if (resp.ok) {
             frameCount++;
             statFramesEl.textContent = frameCount;

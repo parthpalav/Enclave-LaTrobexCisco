@@ -24,6 +24,7 @@ class CrowdAdvectionPredictor:
         self.risk_evaluator = RiskEvaluator(risk_config, grid_rows=grid_rows, grid_cols=grid_cols)
         
         self.prev_active_ids = set()
+        self._seen_first_frame = False
         self.delta_events: List[Tuple[float, int]] = []  # (timestamp, net_person_delta)
 
     def advect_density(self, density_map: np.ndarray, binned_flow: np.ndarray, num_steps: int) -> np.ndarray:
@@ -55,7 +56,9 @@ class CrowdAdvectionPredictor:
         curr_time = time.time()
         curr_ids = {t["track_id"] for t in tracks if t.get("track_id", -1) > 0}
 
-        if self.prev_active_ids:
+        # Compare from the second frame on, including when the previous frame was empty,
+        # so the first person to arrive in an empty scene counts as an arrival.
+        if self._seen_first_frame:
             entered = len(curr_ids - self.prev_active_ids)
             exited = len(self.prev_active_ids - curr_ids)
             net_change = entered - exited
@@ -64,6 +67,7 @@ class CrowdAdvectionPredictor:
                 self.delta_events.append((curr_time, net_change))
 
         self.prev_active_ids = curr_ids
+        self._seen_first_frame = True
 
         # Retain delta events from the last 15 seconds
         cutoff_time = curr_time - 15.0

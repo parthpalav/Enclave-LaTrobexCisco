@@ -70,8 +70,10 @@ class RAFTOpticalFlow(BaseOpticalFlow):
         img1_rgb = cv2.cvtColor(img1_resized, cv2.COLOR_BGR2RGB)
         img2_rgb = cv2.cvtColor(img2_resized, cv2.COLOR_BGR2RGB)
 
-        t1 = torch.from_numpy(img1_rgb).permute(2, 0, 1).to(self.device).float()
-        t2 = torch.from_numpy(img2_rgb).permute(2, 0, 1).to(self.device).float()
+        # Keep uint8: the RAFT transform converts to float and scales to [-1, 1] itself.
+        # Passing float pixels in 0-255 made it produce values far outside that range.
+        t1 = torch.from_numpy(img1_rgb).permute(2, 0, 1).to(self.device)
+        t2 = torch.from_numpy(img2_rgb).permute(2, 0, 1).to(self.device)
 
         # Preprocess using torchvision Raft weights transforms
         t1_prep, t2_prep = self.weights.transforms()(t1, t2)

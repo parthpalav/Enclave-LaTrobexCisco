@@ -118,7 +118,11 @@ class RiskEvaluator:
         density_scale = np.clip((density_map - 1.0) / 2.0, 0.0, 2.0)
 
         # Risk = Local Density Scale * Inward Collision Crush Intensity
-        crush_factor = 0.70 * convergence_intensity + 0.30 * counterflow_intensity
+        # Convergence vs counterflow mix comes from config.yaml (risk weights).
+        w_div = max(0.0, float(self.config.weight_divergence))
+        w_cf = max(0.0, float(self.config.weight_counterflow))
+        total = (w_div + w_cf) or 1.0
+        crush_factor = (w_div / total) * convergence_intensity + (w_cf / total) * counterflow_intensity
         cell_risk_raw = density_scale * crush_factor
 
         cell_risk_map = np.clip(cell_risk_raw, 0.0, 1.0)

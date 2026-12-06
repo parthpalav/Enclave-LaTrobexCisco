@@ -444,7 +444,7 @@
 
         async function fetchAnalytics() {
             try {
-                const res = await fetch('/api/analytics');
+                const res = await fetch('api/analytics');
                 const data = await res.json();
 
                 document.getElementById('globalHeadcount').innerText = data.global_headcount || 0;
@@ -470,14 +470,29 @@
                             const box = document.createElement('div');
                             box.className = 'camera-box';
                             box.id = `box_${c.camera_id}`;
-                            box.innerHTML = `
-                                <div class="camera-box-header">
-                                    <span>${c.zone?.slot ? `Camera ${c.zone.slot} — ` : ''}${c.name}</span>
-                                    <span id="status_${c.camera_id}" class="camera-live">LIVE</span>
-                                </div>
-                                <img src="/video_feed/${c.camera_id}" class="camera-img" alt="${c.name} Stream">
-                                <div class="camera-health" id="health_${c.camera_id}">Waiting for stream telemetry…</div>
-                            `;
+                            // Build with DOM properties so camera names are always shown as text.
+                            const header = document.createElement('div');
+                            header.className = 'camera-box-header';
+                            const title = document.createElement('span');
+                            title.textContent = `${c.zone?.slot ? `Camera ${c.zone.slot} — ` : ''}${c.name}`;
+                            const statusSpan = document.createElement('span');
+                            statusSpan.id = `status_${c.camera_id}`;
+                            statusSpan.className = 'camera-live';
+                            statusSpan.textContent = 'LIVE';
+                            const removeBtn = document.createElement('button');
+                            removeBtn.textContent = 'Remove';
+                            removeBtn.style.cssText = 'margin-left:8px;font-size:10px;background:none;border:1px solid #555;color:#ccc;border-radius:4px;cursor:pointer';
+                            removeBtn.onclick = () => removeCamera(c.camera_id);
+                            header.append(title, statusSpan, removeBtn);
+                            const img = document.createElement('img');
+                            img.src = `video_feed/${encodeURIComponent(c.camera_id)}`;
+                            img.className = 'camera-img';
+                            img.alt = `${c.name} stream`;
+                            const healthDiv = document.createElement('div');
+                            healthDiv.className = 'camera-health';
+                            healthDiv.id = `health_${c.camera_id}`;
+                            healthDiv.textContent = 'Waiting for stream telemetry…';
+                            box.append(header, img, healthDiv);
                             grid.appendChild(box);
                         }
 
@@ -508,17 +523,29 @@
                     });
                 } else {
                     document.getElementById('camCount').innerText = `CCTV devices: 0 / ${data.maximum_cameras || 4}`;
+                    activeCamIds.forEach(id => document.getElementById(`box_${id}`)?.remove());
+                    activeCamIds.clear();
                 }
 
 
+                // Render from the current response every time, so cleared warnings disappear.
                 const alertsList = document.getElementById('alertsList');
-                if (data.alerts && data.alerts.length > 0) {
-                    alertsList.innerHTML = data.alerts.map(a => `
-                        <div class="alert-item">
-                            <span>${a.message}</span>
-                            <span style="color: var(--accent-red); font-weight:700;">${a.level}</span>
-                        </div>
-                    `).join('');
+                alertsList.replaceChildren(...(data.alerts || []).map(a => {
+                    const row = document.createElement('div');
+                    row.className = 'alert-item';
+                    const msg = document.createElement('span');
+                    msg.textContent = a.message;
+                    const lvl = document.createElement('span');
+                    lvl.style.cssText = 'color: var(--accent-red); font-weight:700;';
+                    lvl.textContent = a.level;
+                    row.append(msg, lvl);
+                    return row;
+                }));
+                if (!data.alerts || data.alerts.length === 0) {
+                    const none = document.createElement('div');
+                    none.className = 'alert-item';
+                    none.textContent = data.live_cameras_count ? 'No warnings (evaluation mode, not validated)' : 'No live camera data';
+                    alertsList.appendChild(none);
                 }
             } catch (err) {
                 console.error("Telemetry error:", err);
@@ -531,12 +558,28 @@
         function openAddCameraModal() {
             const source = prompt("Enter RTSP IP Stream URL or local webcam index (e.g. rtsp://192.168.1.100:554/stream or 1):");
             if (source) {
-                fetch('/api/add_camera', {
+                fetch('api/add_camera', {
                     method: 'POST',
                     headers: {'Content-Type': 'application/json'},
                     body: JSON.stringify({source: source, name: `Camera ${activeCamIds.size + 1}`})
-                }).then(() => alert("Camera stream added successfully!"));
+                })
+                    .then(async (res) => {
+                        const body = await res.json().catch(() => ({}));
+                        alert(res.ok && body.success ? 'Camera added.' : `Camera not added: ${body.error || res.status}`);
+                    })
+                    .catch(() => alert('Camera not added: control room unreachable.'));
             }
+        }
+
+        function removeCamera(cameraId) {
+            if (!confirm(`Remove camera ${cameraId}?`)) return;
+            fetch('api/remove_camera', {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({camera_id: cameraId})
+            }).then(async (res) => {
+                if (!res.ok) alert(`Could not remove camera: ${(await res.json().catch(() => ({}))).error || res.status}`);
+            });
         }
     </script>
 </body>
