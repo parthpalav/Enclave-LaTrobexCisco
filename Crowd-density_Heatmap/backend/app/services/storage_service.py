@@ -193,6 +193,15 @@ class StorageService:
         except Exception:  # noqa: BLE001
             pass
 
+    async def drop_cached_latest(self, camera_id: str) -> None:
+        """Forget the cached reading of a camera that was removed, so nothing reports it as current."""
+        if self._redis is None:
+            return
+        try:
+            await self._redis.delete(f"analytics:latest:{camera_id}")
+        except Exception:  # noqa: BLE001
+            pass
+
     async def get_cached_latest(self, camera_id: str) -> dict | None:
         if self._redis is None:
             return None

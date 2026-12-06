@@ -32,7 +32,9 @@ async def latest_heatmap(
     if jpeg is None:
         raise HTTPException(status.HTTP_425_TOO_EARLY, "No frame processed yet")
 
-    latest = pipeline.latest_analytics() or {}
+    latest = pipeline.current_analytics() or {}
+    if latest.get("stale", True):
+        raise HTTPException(status.HTTP_409_CONFLICT, f"Camera is {pipeline.snapshot_status()['state']}")
     b64 = "data:image/jpeg;base64," + base64.b64encode(jpeg).decode("ascii")
     return HeatmapOut(
         camera_id=camera_id,
@@ -43,18 +45,21 @@ async def latest_heatmap(
     )
 
 
-def _mjpeg_generator(pipeline, kind: str, fps: int):
+def _mjpeg_generator(manager, pipeline, kind: str, fps: int):
+    """Sends each new frame once. Ends when the camera is removed or replaced, so a viewer reconnects
+    to the current pipeline instead of watching a stopped one."""
     boundary = b"--frame"
     period = 1.0 / max(1, fps)
-    import time as _time
+    last_ts = None
 
-    while pipeline.running:
-        jpeg = (
-            pipeline.latest_overlay_jpeg()
-            if kind == "overlay"
-            else pipeline.latest_raw_jpeg()
-        )
+    while pipeline.running and manager.get_optional(pipeline.camera_id) is pipeline:
+        latest = pipeline.latest_analytics() or {}
+        ts = latest.get("timestamp")
+        jpeg = None
+        if ts != last_ts:
+            jpeg = pipeline.latest_overlay_jpeg() if kind == "overlay" else pipeline.latest_raw_jpeg()
         if jpeg is not None:
+            last_ts = ts
             yield (
                 boundary
                 + b"\r\nContent-Type: image/jpeg\r\nContent-Length: "
@@ -63,7 +68,7 @@ def _mjpeg_generator(pipeline, kind: str, fps: int):
                 + jpeg
                 + b"\r\n"
             )
-        _time.sleep(period)
+        time.sleep(period)
 
 
 @router.get("/stream/mjpeg")
@@ -77,7 +82,7 @@ async def stream_mjpeg(
     if pipeline is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Camera not found")
     return StreamingResponse(
-        _mjpeg_generator(pipeline, kind, settings.target_fps),
+        _mjpeg_generator(manager, pipeline, kind, settings.target_fps),
         media_type="multipart/x-mixed-replace; boundary=frame",
     )
 
