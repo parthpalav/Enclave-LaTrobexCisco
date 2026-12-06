@@ -626,13 +626,15 @@ class MultiCameraManager:
         # Non-overlapping zones by definition cannot have the same person simultaneously
         authoritative_camera_id = "global_zone_fusion" if all_avatars else ""
         display_avatars = merge_duplicate_avatars(all_avatars)
-        # One measure for every camera: its people after cross-camera de-duplication. A camera that
-        # reports a count but no avatars still counts, instead of being dropped once another has avatars.
-        cams_with_avatars = {av.get("camera_id") for av in all_avatars}
-        count_only = sum(
-            c["headcount"] or 0 for c in camera_summaries if c["included"] and c["camera_id"] not in cams_with_avatars
+        # One measure for every camera: its de-duplicated avatars plus the people it counted but could
+        # not place as avatars. A camera with no avatars still counts in full; one with fewer avatars
+        # than detections keeps the remainder instead of losing it.
+        unplaced = sum(
+            max(0, (c["headcount"] or 0) - camera_avatar_counts.get(c["camera_id"], 0))
+            for c in camera_summaries
+            if c["included"]
         )
-        unique_headcount = len(display_avatars) + count_only
+        unique_headcount = len(display_avatars) + unplaced
         predicted_30s = max(0, unique_headcount + predicted_30s)
         predicted_60s = max(0, unique_headcount + predicted_60s)
         predicted_120s = max(0, unique_headcount + predicted_120s)

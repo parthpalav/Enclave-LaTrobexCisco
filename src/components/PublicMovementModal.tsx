@@ -335,6 +335,7 @@ export const PublicMovementModal: React.FC<PublicMovementModalProps> = ({ isOpen
             <div>
               <p className="text-[10px] uppercase font-mono tracking-wider text-slate-400">Total Headcount</p>
               <p className="text-lg font-black text-white font-mono">{activeHeadcount} Ppl</p>
+              <p className="text-[9px] text-slate-500">Cross-camera merge: evaluation, not validated</p>
             </div>
           </div>
 
