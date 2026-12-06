@@ -36,3 +36,4 @@ dist/
 .env
 server/data/
 .claude/launch.json
+data/camera_tokens.json

@@ -65,11 +65,12 @@ def test_get_alarm_event(client):
     res = client.get('/api/alarm_event')
     assert res.status_code in [200, 204]
 
-def test_heartbeat_endpoint(client):
-    """Test camera node heartbeat ping."""
+def test_heartbeat_endpoint(client, tokens):
+    """A heartbeat from a registered camera is acknowledged with its frame age."""
+    assert _upload(client, "test_webcam_1").status_code == 200
     res = client.post('/api/heartbeat', json={"camera_id": "test_webcam_1"})
     assert res.status_code == 200
-    assert res.get_json() == {"ok": True}
+    assert res.get_json()["registered"] is True
 
 def test_add_camera_endpoint(client):
     """Test registration of a camera stream."""
@@ -242,3 +243,75 @@ def test_first_arrival_after_empty_frame_counts():
     predictor = CrowdAdvectionPredictor(PredictionConfig(), RiskConfig())
     assert predictor.compute_net_flow_rate([]) == 0.0
     assert predictor.compute_net_flow_rate([{"track_id": 1}]) > 0
+
+
+@pytest.fixture
+def tokens(tmp_path, monkeypatch):
+    import dashboard_server
+    from camera_tokens import CameraTokens
+
+    store = CameraTokens(str(tmp_path / "tokens.json"))
+    monkeypatch.setattr(dashboard_server, "camera_tokens", store)
+    return store
+
+
+def _upload(client, cam_id, token=None):
+    headers = {"X-Camera-Token": token} if token else {}
+    return client.post(
+        "/api/stream_upload",
+        data={"frame": (io.BytesIO(_jpeg()), "f.jpg"), "camera_id": cam_id},
+        headers=headers,
+        content_type="multipart/form-data",
+    )
+
+
+def test_enrolled_camera_only_accepts_its_own_token(client, tokens, monkeypatch):
+    import dashboard_server
+
+    res = client.post("/api/enroll", json={"camera_id": "phone_a"})
+    assert res.status_code == 201
+    token = res.get_json()["token"]
+    other = client.post("/api/enroll", json={"camera_id": "phone_b"}).get_json()["token"]
+
+    assert _upload(client, "phone_a").status_code == 401
+    assert _upload(client, "phone_a", other).status_code == 401
+    assert _upload(client, "phone_a", token).status_code == 200
+
+    # Tokens survive a restart (only hashes are stored).
+    from camera_tokens import CameraTokens
+    assert CameraTokens(tokens.path).check("phone_a", token)
+
+    # With tokens required, an unenrolled id is refused too.
+    monkeypatch.setattr(dashboard_server, "REQUIRE_CAMERA_TOKENS", True)
+    assert _upload(client, "phone_c").status_code == 401
+    assert client.post("/api/heartbeat", json={"camera_id": "phone_c"}).status_code == 401
+
+
+def test_heartbeat_and_feed_say_when_a_camera_is_unknown(client, tokens):
+    assert client.post("/api/heartbeat", json={"camera_id": "nobody"}).status_code == 404
+    assert client.post("/api/heartbeat", json={"camera_id": "../x"}).status_code == 400
+    assert client.get("/video_feed/nobody").status_code == 404
+
+
+class SilentWorker:
+    def __init__(self, camera_id, last_frame_time, push=True):
+        import threading
+        self.camera_id = camera_id
+        self.last_frame_time = last_frame_time
+        self.is_push_stream = push
+        self.lock = threading.Lock()
+        self.stopped = False
+
+    def stop(self):
+        self.stopped = True
+
+
+def test_cleanup_only_removes_cameras_that_are_still_silent():
+    now = time.time()
+    fresh = SilentWorker("fresh", now - 1)
+    silent = SilentWorker("silent", now - 60)
+    camera_manager.workers.update({"fresh": fresh, "silent": silent})
+    removed = camera_manager.remove_silent_workers(now)
+    assert removed == [silent] and silent.stopped
+    assert camera_manager.workers.get("fresh") is fresh and not fresh.stopped
+    camera_manager.workers.pop("fresh")

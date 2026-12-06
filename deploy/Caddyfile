@@ -5,7 +5,13 @@
 
 	# Camera admin surfaces have no login of their own, so they sit behind basic auth.
 	# Attendee screens, billboards and the relay stay open.
-	@cameraAdmin path /control-room /control-room/* /api/*
+	# Camera admin needs the operator login. Camera uploads and heartbeats skip it and use
+	# per-camera tokens instead (REQUIRE_CAMERA_TOKENS=1 on the control room), so devices
+	# never hold the admin password.
+	@cameraAdmin {
+		path /control-room /control-room/* /api/*
+		not path /control-room/api/stream_upload /control-room/api/heartbeat
+	}
 	basic_auth @cameraAdmin {
 		{$CAMERA_ADMIN_USER:operator} {$CAMERA_ADMIN_HASH}
 	}

@@ -126,6 +126,7 @@
     <div class="stat-box"><div class="stat-val" id="statErr">0</div>Errors</div>
   </div>
 
+  <script src="static/camera_upload.js"></script>
   <script>
     const video   = document.getElementById('video');
     const canvas  = document.getElementById('canvas');
@@ -194,23 +195,21 @@
           return;
         }
         const camId = camIdEl.value.trim() || 'phone_1';
-        const fd = new FormData();
-        fd.append('frame', blob, 'frame.jpg');
-        fd.append('camera_id', camId);
-        fd.append('device_name', `Phone CCTV (${camId})`);
-
+        let result;
         try {
-          const resp = await fetch('api/stream_upload', { method: 'POST', body: fd });
-          if (resp.ok) {
-            frameCount++;
-            statFramesEl.textContent = frameCount;
-          } else {
-            errCount++;
-            statErrEl.textContent = errCount;
-          }
+          result = await CameraUpload.uploadFrame(camId, blob, `Phone CCTV (${camId})`);
         } catch (e) {
+          result = { ok: false, error: e.message };
+        }
+        // Say "live" only once the dashboard has accepted a frame, and say why when it does not.
+        if (result.ok) {
+          frameCount++;
+          statFramesEl.textContent = frameCount;
+          setStatus('✓ Streaming live to the control room', 'ok');
+        } else {
           errCount++;
           statErrEl.textContent = errCount;
+          setStatus('✗ Frame not accepted: ' + result.error, 'err');
         }
 
         // FPS update
@@ -230,7 +229,7 @@
         setStatus('Opening camera...', 'warn');
         await openCamera();
         localStorage.setItem('crowdflow_camera_id', camIdEl.value.trim() || generatedCameraId);
-        setStatus('<span class="ok">✓ Camera open. Starting stream...</span>');
+        setStatus('Camera open. Waiting for the control room to accept a frame...', 'warn');
 
         const interval = Math.round(1000 / TARGET_FPS);
         sendLoop = setInterval(sendFrame, interval);
@@ -238,9 +237,8 @@
         startBtn.style.display = 'none';
         stopBtn.style.display  = 'block';
         camIdEl.disabled = true;
-        setStatus('<span class="ok">✓ Streaming live to Central Dashboard</span>');
       } catch (e) {
-        setStatus(`<span class="err">✗ Camera error: ${e.message}<br>Try opening this page in Chrome or Safari.</span>`);
+        setStatus(`✗ Camera error: ${e.message}. Try opening this page in Chrome or Safari.`, 'err');
       }
     });
 

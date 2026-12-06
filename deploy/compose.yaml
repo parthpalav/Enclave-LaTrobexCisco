@@ -53,6 +53,12 @@ services:
   control-room:
     build: { context: .., dockerfile: deploy/Dockerfile.control-room }
     restart: unless-stopped
+    environment:
+      REQUIRE_CAMERA_TOKENS: "1"
+      CAMERA_TOKEN_FILE: /data/camera_tokens.json
+      CAMERA_TOKENS: ${CAMERA_TOKENS:-}
+    volumes:
+      - control-room-data:/data
 
   postgres:
     image: postgres:16-alpine
@@ -82,3 +88,4 @@ volumes:
   caddy-data:
   relay-data:
   pgdata:
+  control-room-data:
