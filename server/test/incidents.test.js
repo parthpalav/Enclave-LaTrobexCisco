@@ -47,6 +47,87 @@ test('duplicate raise and retried request ids do not create a second incident', 
   assert.equal(b.changed, false);
   assert.equal(c.changed, false);
   assert.equal(a.incident.id, c.incident.id);
+  const reused = await emitAck(op, 'incident:raise', { hazard: 'GENERAL', mode: 'live', requestId: 'same' });
+  assert.deepEqual(reused, { ok: false, error: 'request_id_reused' });
+});
+
+test('a different hazard only replaces the active incident when asked to', async (t) => {
+  const relay = await startRelay();
+  t.after(relay.close);
+  const op = await relay.operator();
+  const a = (await emitAck(op, 'incident:raise', { hazard: 'FIRE', mode: 'live', requestId: 'a' })).incident;
+
+  const refused = await emitAck(op, 'incident:raise', { hazard: 'EARTHQUAKE', mode: 'live', requestId: 'b' });
+  assert.equal(refused.error, 'active_incident_exists');
+  assert.equal(refused.incident.id, a.id);
+
+  const b = await emitAck(op, 'incident:raise', { hazard: 'EARTHQUAKE', mode: 'live', requestId: 'b2', replaces: a.id });
+  assert.equal(b.changed, true);
+  assert.equal(b.incident.supersedes, a.id);
+
+  // A delayed retry of A returns A's committed outcome and leaves B in place.
+  const retry = await emitAck(op, 'incident:raise', { hazard: 'FIRE', mode: 'live', requestId: 'a' });
+  assert.equal(retry.ok, true);
+  assert.equal(retry.changed, false);
+  assert.equal(retry.superseded, true);
+  assert.equal(retry.incident.id, a.id);
+  assert.equal(relay.store.current('live').id, b.incident.id);
+});
+
+test('a failed save changes nothing, broadcasts nothing, and the retry works', async (t) => {
+  const relay = await startRelay();
+  t.after(relay.close);
+  const display = await relay.client({ clientType: 'attendee' });
+  const op = await relay.operator();
+
+  for (const method of ['writeFileSync', 'renameSync']) {
+    const mock = t.mock.method(fs, method, () => {
+      throw new Error('disk full');
+    });
+    const failed = await emitAck(op, 'incident:raise', { hazard: 'FIRE', mode: 'live', requestId: 'r' });
+    mock.mock.restore();
+    assert.deepEqual(failed, { ok: false, error: 'storage_failed' });
+    assert.equal(relay.store.current('live'), null);
+    const late = await relay.client({ clientType: 'attendee' });
+    assert.deepEqual(await waitFor(() => received(late, 'incident-snapshot')[0]), []);
+  }
+  assert.equal(received(display, 'incident').length, 0);
+
+  const ok = await emitAck(op, 'incident:raise', { hazard: 'FIRE', mode: 'live', requestId: 'r' });
+  assert.equal(ok.changed, true);
+  await waitFor(() => received(display, 'incident')[0]);
+
+  const mock = t.mock.method(fs, 'renameSync', () => {
+    throw new Error('disk full');
+  });
+  const clearFailed = await emitAck(op, 'incident:clear', { incidentId: ok.incident.id, requestId: 'c' });
+  mock.mock.restore();
+  assert.equal(clearFailed.error, 'storage_failed');
+  assert.equal(relay.store.current('live').state, 'active');
+  const cleared = await emitAck(op, 'incident:clear', { incidentId: ok.incident.id, requestId: 'c' });
+  assert.equal(cleared.changed, true);
+});
+
+test('a failed audit append still commits, and the entry is written later', async (t) => {
+  const first = await startRelay();
+  const op = await first.operator();
+  const mock = t.mock.method(fs, 'appendFileSync', () => {
+    throw new Error('audit disk full');
+  });
+  const res = await emitAck(op, 'incident:raise', { hazard: 'FIRE', mode: 'live', requestId: 'x' });
+  mock.mock.restore();
+  assert.equal(res.ok, true);
+  assert.deepEqual(first.store.recentAudit(), []);
+  await first.close();
+
+  // After a restart the outbox is flushed, and the request id still maps to the same outcome.
+  const second = await startRelay({ dir: first.dir });
+  t.after(second.close);
+  assert.equal(second.store.recentAudit().length, 1);
+  const op2 = await second.operator();
+  const retry = await emitAck(op2, 'incident:raise', { hazard: 'FIRE', mode: 'live', requestId: 'x' });
+  assert.equal(retry.changed, false);
+  assert.equal(retry.incident.id, res.incident.id);
 });
 
 test('late joiners get the active incident and then the clear', async (t) => {
@@ -114,12 +195,23 @@ test('device roster goes to operators only and receipts are counted per device',
   assert.equal(received(phone, 'devices').length, 0);
 
   const { incident } = await emitAck(op, 'incident:raise', { hazard: 'GENERAL', mode: 'live' });
-  phone.emit('incident:receipt', { incidentId: incident.id, stage: 'received' });
-  phone.emit('incident:receipt', { incidentId: incident.id, stage: 'rendered' });
-  phone.emit('incident:receipt', { incidentId: incident.id, stage: 'rendered' });
+  const rev = incident.revision;
+  phone.emit('incident:receipt', { incidentId: incident.id, revision: rev - 1, stage: 'received' }); // wrong revision: ignored
+  phone.emit('incident:receipt', { incidentId: incident.id, revision: rev, stage: 'received' });
+  phone.emit('incident:receipt', { incidentId: incident.id, revision: rev, stage: 'rendered' });
+  phone.emit('incident:receipt', { incidentId: incident.id, revision: rev, stage: 'rendered' });
   const summary = await waitFor(() => received(op, 'incident-receipts').find((r) => r.rendered === 1));
   assert.equal(summary.received, 1);
+  assert.equal(summary.revision, rev);
   assert.deepEqual(summary.byType.attendee, { received: 1, rendered: 1 });
+
+  // The clear is a new revision with its own receipts.
+  const cleared = (await emitAck(op, 'incident:clear', { incidentId: incident.id })).incident;
+  phone.emit('incident:receipt', { incidentId: incident.id, revision: cleared.revision, stage: 'received' });
+  const clearSummary = await waitFor(() =>
+    received(op, 'incident-receipts').find((r) => r.revision === cleared.revision && r.received === 1),
+  );
+  assert.equal(clearSummary.state, 'cleared');
 });
 
 test('login issues an operator token and locks out repeated failures', async (t) => {
