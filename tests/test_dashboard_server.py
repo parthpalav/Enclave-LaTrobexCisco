@@ -147,12 +147,14 @@ def test_push_to_a_network_camera_id_is_a_conflict(client):
     assert res.status_code == 409
 
 
-def test_add_and_remove_camera_validation(client):
+def test_add_and_remove_camera_validation(client, tokens):
     bad = client.post('/api/add_camera', json={"camera_id": "x", "name": "<script>", "source": "0"})
     assert bad.status_code == 400
     bad = client.post('/api/add_camera', json={"camera_id": "x", "name": "X", "source": "/etc/passwd"})
     assert bad.status_code == 400
-    assert client.post('/api/remove_camera', json={"camera_id": "nope"}).status_code == 404
+    assert client.post('/api/remove_camera', json={"camera_id": "../x"}).status_code == 400
+    gone = client.post('/api/remove_camera', json={"camera_id": "nope"}).get_json()
+    assert gone["revoked"] is True and gone["was_running"] is False
 
 
 def test_slots_are_reused_after_devices_leave():
@@ -332,3 +334,71 @@ def test_global_count_keeps_cameras_without_avatars():
         camera_manager.workers.pop("b")
     assert data["global_headcount"] == 5
     assert data["predicted_headcounts"]["120s"] == 5 + 3  # only camera b forecasts growth
+
+
+def test_a_removed_camera_stays_out_while_its_sender_keeps_going(client, tokens):
+    import dashboard_server
+
+    token = client.post("/api/enroll", json={"camera_id": "phone_r"}).get_json()["token"]
+    assert _upload(client, "phone_r", token).status_code == 200
+    assert client.post("/api/remove_camera", json={"camera_id": "phone_r"}).get_json()["was_running"] is True
+    refused = _upload(client, "phone_r", token)
+    assert refused.status_code == 401 and refused.get_json()["error"] == "revoked"
+    assert "phone_r" not in dashboard_server.camera_manager.workers
+    # Even an unenrolled sender using that id is refused, until an operator enrolls it again.
+    assert _upload(client, "phone_r").status_code == 401
+    fresh = client.post("/api/enroll", json={"camera_id": "phone_r"}).get_json()["token"]
+    assert _upload(client, "phone_r", fresh).status_code == 200
+    inventory = {r["camera_id"]: r for r in client.get("/api/camera_tokens").get_json()}
+    assert inventory["phone_r"]["revoked"] is False
+    dashboard_server.camera_manager.remove_camera("phone_r")
+
+
+def test_rotation_and_revocation_beat_the_seed_after_a_restart(tmp_path):
+    from camera_tokens import CameraTokens
+
+    path = str(tmp_path / "t.json")
+    seeded = CameraTokens(path, seed="gate:seed-token,door:door-token")
+    assert seeded.check("gate", "seed-token")
+    new = seeded.enroll("gate")
+    seeded.revoke("door")
+    restarted = CameraTokens(path, seed="gate:seed-token,door:door-token")
+    assert restarted.check("gate", new) and not restarted.check("gate", "seed-token")
+    assert restarted.is_revoked("door") and not restarted.check("door", "door-token")
+
+
+def test_a_failed_save_does_not_change_the_live_grant(tmp_path, monkeypatch):
+    import camera_tokens
+    from camera_tokens import CameraTokens
+
+    store = CameraTokens(str(tmp_path / "t.json"), seed="cam:old")
+
+    def broken(*a, **k):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(camera_tokens.os, "replace", broken)
+    with pytest.raises(OSError):
+        store.enroll("cam")
+    assert store.check("cam", "old")
+
+
+def test_a_stale_feed_shows_no_signal_instead_of_the_last_picture():
+    import dashboard_server
+
+    class Worker:
+        camera_id = "stale_cam"
+        last_frame_time = time.time() - 60
+
+        def get_stream_frame_with_seq(self):
+            return 1, np.zeros((10, 10, 3), np.uint8)
+
+    worker = Worker()
+    dashboard_server.camera_manager.workers["stale_cam"] = worker
+    try:
+        gen = dashboard_server.generate_camera_stream(worker)
+        chunk = next(gen)
+        assert chunk.startswith(b"--frame")
+        img = cv2.imdecode(np.frombuffer(chunk.split(b"\r\n\r\n", 1)[1][:-2], np.uint8), cv2.IMREAD_COLOR)
+        assert img.shape[:2] == (360, 640)
+    finally:
+        dashboard_server.camera_manager.workers.pop("stale_cam", None)
