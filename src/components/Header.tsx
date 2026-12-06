@@ -1,13 +1,14 @@
 import React from 'react';
-import { ShieldAlert, Server, Radar } from 'lucide-react';
+import { ShieldAlert, LogOut, Radar } from 'lucide-react';
 
 interface HeaderProps {
   isConnected: boolean;
   onDisasterDetectionClick?: () => void;
+  venueName?: string;
+  onSignOut?: () => void;
 }
 
-export const Header: React.FC<HeaderProps> = ({ isConnected, onDisasterDetectionClick }) => {
-  const hostname = typeof window !== 'undefined' && window.location.hostname ? window.location.hostname : 'localhost';
+export const Header: React.FC<HeaderProps> = ({ isConnected, onDisasterDetectionClick, venueName, onSignOut }) => {
 
   return (
     <header className="bg-slate-900/90 backdrop-blur-md border-b border-slate-800 px-6 py-3.5 flex items-center justify-between shadow-lg shrink-0">
@@ -20,7 +21,7 @@ export const Header: React.FC<HeaderProps> = ({ isConnected, onDisasterDetection
             CrowdShield Admin Dashboard
           </h1>
           <p className="text-xs text-slate-400 font-medium">
-            Event Monitoring & Emergency Dispatch Center
+            {venueName ? `Operator console · ${venueName}` : 'Operator console'}
           </p>
         </div>
       </div>
@@ -38,10 +39,15 @@ export const Header: React.FC<HeaderProps> = ({ isConnected, onDisasterDetection
           </button>
         )}
 
-        <div className="hidden sm:flex items-center space-x-2 bg-slate-850 border border-slate-800 px-3 py-1.5 rounded-lg text-xs font-mono text-slate-300">
-          <Server className="w-3.5 h-3.5 text-slate-400" />
-          <span>Local Node: {hostname}:5001</span>
-        </div>
+        {onSignOut && (
+          <button
+            onClick={onSignOut}
+            className="hidden sm:flex items-center space-x-2 border border-slate-700 px-3 py-1.5 rounded-lg text-xs text-slate-300 hover:text-white hover:bg-slate-800"
+          >
+            <LogOut className="w-3.5 h-3.5" />
+            <span>Sign out</span>
+          </button>
+        )}
 
         <div className={`flex items-center space-x-2 px-3 py-1.5 rounded-full border text-xs font-semibold ${
           isConnected 
