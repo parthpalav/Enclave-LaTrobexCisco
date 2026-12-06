@@ -88,7 +88,7 @@ function createAuth({ secret, operatorPassword, accounts = [], telemetryKey, rev
 
   const checkTelemetryKey = (key) => Boolean(telemetryKey) && typeof key === 'string' && safeEqual(key, telemetryKey);
 
-  return { issue, verify, revoke, login, checkTelemetryKey };
+  return { issue, verify, revoke, login, checkTelemetryKey, safeEqual };
 }
 
 function loadRevocations(file) {

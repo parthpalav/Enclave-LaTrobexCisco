@@ -3,6 +3,7 @@ const crypto = require('crypto');
 
 const logger = require('./utils/logger');
 const { createRelay } = require('./app');
+const { parseManagedDisplays } = require('./socket/socketHandler');
 const { createAuth, parseAccounts } = require('./lib/auth');
 const { loadVenue, liveReadiness } = require('./lib/venue');
 const { IncidentStore } = require('./lib/incidentStore');
@@ -65,6 +66,7 @@ const { server, io } = createRelay({
   staticDir: process.env.STATIC_DIR || null,
   trustProxy: process.env.TRUST_PROXY || null,
   liveEnabled,
+  managedDisplays: parseManagedDisplays(process.env.MANAGED_DISPLAYS),
 });
 
 server.listen(PORT, HOST, () => {

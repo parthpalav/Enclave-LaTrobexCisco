@@ -1,9 +1,13 @@
 const fs = require('fs');
+const crypto = require('crypto');
 
 const HAZARDS = ['OVERCROWDING', 'EARTHQUAKE', 'FIRE', 'GENERAL'];
 
 function loadVenue(file) {
-  const venue = JSON.parse(fs.readFileSync(file, 'utf8'));
+  const raw = fs.readFileSync(file, 'utf8');
+  const venue = JSON.parse(raw);
+  // Every incident records which version of the venue file its wording and routes came from.
+  venue.revision = crypto.createHash('sha256').update(raw).digest('hex').slice(0, 12);
   const problems = [];
   if (!venue.id || !venue.name) problems.push('id and name are required');
   if (!(venue.capacity > 0)) problems.push('capacity must be a positive number');
@@ -37,6 +41,18 @@ function liveReadiness(venue) {
     problems.push('helpContact needs a label and a dialable phone number');
   }
   if (!venue.assemblyPoints.length) problems.push('at least one assembly point is required');
+  const ids = new Set();
+  for (const p of venue.assemblyPoints) {
+    const label = p.id || p.name || '(unnamed)';
+    if (!p.id || !p.name) problems.push(`assembly point ${label} needs an id and a name`);
+    if (ids.has(p.id)) problems.push(`assembly point id ${p.id} is used twice`);
+    ids.add(p.id);
+    if (!(Math.abs(p.latitude) <= 90) || !(Math.abs(p.longitude) <= 180)) problems.push(`assembly point ${label} has coordinates out of range`);
+    if (typeof p.accessible !== 'boolean') problems.push(`assembly point ${label} must say whether it is step-free (accessible: true/false)`);
+  }
+  if (venue.assemblyPoints.length && !venue.assemblyPoints.some((p) => p.accessible)) {
+    problems.push('at least one assembly point must be step-free');
+  }
   for (const hazard of HAZARDS) {
     const m = venue.messages[hazard];
     if (!m || !m.title || !m.headline || !m.body || !m.speech) problems.push(`messages.${hazard} needs title, headline, body and speech`);
@@ -50,6 +66,7 @@ function buildMessage(venue, hazard) {
   return {
     ...text,
     venueName: venue.name,
+    venueRevision: venue.revision,
     assemblyPoint: venue.assemblyPoints[0] || null,
     helpContact: venue.helpContact || null,
   };

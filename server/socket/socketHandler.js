@@ -15,13 +15,28 @@ const reply = (ack, body) => {
  *  - operator: authenticated with a signed token, may raise and clear incidents, sees the device roster.
  *  - display: anonymous and read-only. Joins either the live or the drill audience.
  */
-function initSocketHandler(io, { auth, store, venue, logger, crowd, liveEnabled = false }) {
+/** Parses MANAGED_DISPLAYS ("lobby-1:key,gate-2:key") into enrolled screens. */
+function parseManagedDisplays(value) {
+  if (!value) return [];
+  return value.split(',').map((pair) => {
+    const i = pair.indexOf(':');
+    if (i < 1) throw new Error('MANAGED_DISPLAYS must look like id:key,id:key');
+    return { id: pair.slice(0, i).trim(), key: pair.slice(i + 1) };
+  });
+}
+
+function initSocketHandler(io, { auth, store, venue, logger, crowd, liveEnabled = false, managedDisplays = [] }) {
   // incidentId -> { revision, byDevice: Map(deviceId -> receipt) }. Only current incidents are kept.
   // shortcut: receipts live in memory; screens re-acknowledge on reconnect, so counts rebuild after a restart.
   const receipts = new Map();
 
   io.use((socket, next) => {
-    const { token, clientType, audience, deviceId } = socket.handshake.auth || {};
+    const { token, clientType, audience, deviceId, deviceKey } = socket.handshake.auth || {};
+    // An enrolled screen proves who it is; its id can not be borrowed by a browser tab.
+    const enrolled = managedDisplays.find((d) => d.id === deviceId);
+    if (enrolled && !(typeof deviceKey === 'string' && auth.safeEqual(deviceKey, enrolled.key))) {
+      return next(new Error('unauthorized'));
+    }
     let claims = null;
     if (token) {
       claims = auth.verify(token);
@@ -40,6 +55,7 @@ function initSocketHandler(io, { auth, store, venue, logger, crowd, liveEnabled 
       audience: audience === 'drill' ? 'drill' : 'live',
       deviceId: typeof deviceId === 'string' && deviceId ? deviceId.slice(0, 64) : socket.id,
       connectedAt: new Date().toISOString(),
+      managed: Boolean(enrolled),
     };
     next();
   });
@@ -52,6 +68,7 @@ function initSocketHandler(io, { auth, store, venue, logger, crowd, liveEnabled 
       deviceId: s.data.deviceId,
       clientType: s.data.clientType,
       audience: s.data.audience,
+      managed: s.data.managed,
       connectedAt: s.data.connectedAt,
     }));
     io.to('operators').emit('devices', list);
@@ -75,6 +92,14 @@ function initSocketHandler(io, { auth, store, venue, logger, crowd, liveEnabled 
       const t = (summary.byType[r.clientType] ||= { received: 0, rendered: 0 });
       if (r.receivedAt) { summary.received += 1; t.received += 1; }
       if (r.renderedAt) { summary.rendered += 1; t.rendered += 1; }
+    }
+    // Enrolled screens are a known denominator: live alerts expect all of them, drills those in the drill audience.
+    const expected = incident.mode === 'live'
+      ? managedDisplays.map((d) => d.id)
+      : displays().filter((s) => s.data.managed && s.data.audience === 'drill').map((s) => s.data.deviceId);
+    if (expected.length) {
+      const shown = expected.filter((id) => byDevice.get(id)?.renderedAt);
+      summary.managed = { expected: expected.length, rendered: shown.length, missing: expected.filter((id) => !shown.includes(id)) };
     }
     return summary;
   }
@@ -181,6 +206,22 @@ function initSocketHandler(io, { auth, store, venue, logger, crowd, liveEnabled 
       reply(ack, result);
     });
 
+    socket.on('incident:phase', (data = {}, ack) => {
+      if (role !== 'operator') return reply(ack, { ok: false, error: 'forbidden' });
+      if (!sessionValid()) return reply(ack, { ok: false, error: 'session_expired' });
+      const requestId = typeof data.requestId === 'string' ? data.requestId.slice(0, 80) : null;
+      const result = run('phase', () =>
+        store.setPhase({ incidentId: data.incidentId, phase: data.phase, actor, requestId, issuedAt: data.issuedAt }),
+      );
+      if (!result.ok) return reply(ack, result);
+      if (result.changed) {
+        broadcast(result.incident);
+        io.to('operators').emit('incident-receipts', receiptSummary(result.incident));
+        logger.alert('Incident phase changed', `${result.incident.hazard} -> ${result.incident.phase} by ${actor}`);
+      }
+      reply(ack, result);
+    });
+
     socket.on('incident:receipt', (data = {}) => {
       if (role !== 'display' || !RECEIPT_STAGES.includes(data.stage)) return;
       const incident = store.findById(data.incidentId);
@@ -202,4 +243,4 @@ function initSocketHandler(io, { auth, store, venue, logger, crowd, liveEnabled 
   return { emitCrowd };
 }
 
-module.exports = { initSocketHandler };
+module.exports = { initSocketHandler, parseManagedDisplays };

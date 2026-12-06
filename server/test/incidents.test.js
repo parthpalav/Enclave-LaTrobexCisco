@@ -364,3 +364,47 @@ test('an idle operator socket is dropped when its session expires', async (t) =>
   await waitFor(() => op.disconnected, 2000);
   assert.ok(received(op, 'session-ended').length >= 1);
 });
+
+test('an earthquake starts in shelter and only the operator sends people out', async (t) => {
+  const relay = await startRelay();
+  t.after(relay.close);
+  const op = await relay.operator();
+  const phone = await relay.client({ clientType: 'attendee', audience: 'drill' });
+  const { incident } = await emitAck(op, 'incident:raise', { hazard: 'EARTHQUAKE', mode: 'drill', requestId: 'q' });
+  assert.equal(incident.phase, 'shelter');
+  assert.equal(incident.message.venueRevision.length, 12, 'the venue file version is frozen into the incident');
+
+  const moved = await emitAck(op, 'incident:phase', { incidentId: incident.id, phase: 'evacuate', requestId: 'p' });
+  assert.equal(moved.incident.phase, 'evacuate');
+  assert.equal(moved.incident.revision, incident.revision + 1);
+  await waitFor(() => received(phone, 'incident').some((i) => i.phase === 'evacuate'));
+  const back = await emitAck(op, 'incident:phase', { incidentId: incident.id, phase: 'shelter', requestId: 'p2' });
+  assert.equal(back.error, 'invalid_phase');
+});
+
+test('enrolled billboards must prove their key and form the expected delivery count', async (t) => {
+  const relay = await startRelay({ managedDisplays: [{ id: 'lobby-1', key: 'k1' }, { id: 'gate-2', key: 'k2' }] });
+  t.after(relay.close);
+  await assert.rejects(relay.client({ clientType: 'billboard', deviceId: 'lobby-1', deviceKey: 'wrong' }), /unauthorized/);
+  const lobby = await relay.client({ clientType: 'billboard', deviceId: 'lobby-1', deviceKey: 'k1' });
+  const op = await relay.operator();
+
+  const { incident } = await emitAck(op, 'incident:raise', { hazard: 'FIRE', mode: 'live', requestId: 'm' });
+  await waitFor(() => received(lobby, 'incident').length);
+  lobby.emit('incident:receipt', { incidentId: incident.id, revision: incident.revision, stage: 'rendered' });
+  const summary = await waitFor(() => received(op, 'incident-receipts').find((r) => r.managed?.rendered === 1));
+  assert.deepEqual(summary.managed, { expected: 2, rendered: 1, missing: ['gate-2'] });
+});
+
+test('live readiness checks assembly point ids, coordinates and step-free access', () => {
+  const { liveReadiness } = require('../lib/venue');
+  const { venue } = require('./helpers');
+  const base = { ...venue, isExample: false };
+  assert.deepEqual(liveReadiness(base), []);
+  const bad = { ...base, assemblyPoints: [{ id: 'a', name: 'A', latitude: 200, longitude: 0, accessible: false }, { id: 'a', name: 'B', latitude: 0, longitude: 0 }] };
+  const problems = liveReadiness(bad).join(' | ');
+  assert.match(problems, /out of range/);
+  assert.match(problems, /used twice/);
+  assert.match(problems, /accessible: true\/false/);
+  assert.match(problems, /step-free/);
+});
