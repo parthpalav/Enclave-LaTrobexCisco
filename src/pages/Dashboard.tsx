@@ -1,5 +1,7 @@
-import React, { useState, useCallback, useEffect } from 'react';
+import React, { useState, useCallback, useEffect, useRef } from 'react';
+import { AlertTriangle, CheckCircle2 } from 'lucide-react';
 import { useSocket } from '../hooks/useSocket';
+import type { Hazard, Incident, IncidentMode, CommandResult } from '../hooks/useSocket';
 import { Header } from '../components/Header';
 import { ControlButtons } from '../components/ControlButtons';
 import { HeatmapPanel } from '../components/heatmap/HeatmapPanel';
@@ -12,254 +14,213 @@ import type { ToastMessage } from '../components/Toast';
 import { QRCodePanel } from '../components/QRCodePanel';
 import { BillboardPanel } from '../components/BillboardPanel';
 import { ConnectedDevicesPanel } from '../components/ConnectedDevicesPanel';
+import { OperatorLogin } from '../components/OperatorLogin';
+import { getOperatorToken, setOperatorToken } from '../services/relay';
 import { speakEmergency, stopEmergencySpeech } from '../utils/speech';
-import { AlertTriangle } from 'lucide-react';
+
+const ERROR_TEXT: Record<string, string> = {
+  not_connected: 'Not connected to the relay.',
+  no_acknowledgement: 'The relay did not confirm the command. Check the connection and try again.',
+  storage_failed: 'The relay could not save the alert, so it was not sent.',
+  forbidden: 'This session is not allowed to do that. Sign in again.',
+  simulator_must_be_drill: 'The simulator can only start drills.',
+  not_found: 'That alert no longer exists.',
+};
 
 export const Dashboard: React.FC = () => {
-  const {
-    isConnected,
-    connectedDevices,
-    devicesList,
-    crowdCount,
-    venueCapacity,
-    crowdStatus,
-    isEmergency,
-    emergencyPayload,
-    raiseSOS,
-    clearSOS,
-  } = useSocket();
+  const [token, setToken] = useState<string | null>(() => getOperatorToken());
+  const [notice, setNotice] = useState<string | null>(null);
 
-  const [isModalOpen, setIsModalOpen] = useState<boolean>(false);
-  const [isDisasterMenuOpen, setIsDisasterMenuOpen] = useState<boolean>(false);
-  const [isEEWOverlayOpen, setIsEEWOverlayOpen] = useState<boolean>(false);
-  const [isPublicMovementOpen, setIsPublicMovementOpen] = useState<boolean>(false);
-  const [autoTriggerInfo, setAutoTriggerInfo] = useState<string | null>(null);
+  const signOut = useCallback((message: string | null = null) => {
+    setOperatorToken(null);
+    setToken(null);
+    setNotice(message);
+  }, []);
+
+  if (!token) {
+    return (
+      <OperatorLogin
+        notice={notice}
+        onSignedIn={(t) => {
+          setOperatorToken(t);
+          setNotice(null);
+          setToken(t);
+        }}
+      />
+    );
+  }
+
+  return <OperatorConsole token={token} onSignOut={signOut} />;
+};
+
+interface OperatorConsoleProps {
+  token: string;
+  onSignOut: (message?: string | null) => void;
+}
+
+const OperatorConsole: React.FC<OperatorConsoleProps> = ({ token, onSignOut }) => {
+  const { isConnected, venue, incidents, devices, receipts, crowdCount, crowdStatus, raiseIncident, clearIncident } = useSocket({
+    clientType: 'operator',
+    token,
+    onUnauthorized: () => onSignOut('Your session has expired. Sign in again.'),
+  });
+
+  const [isModalOpen, setIsModalOpen] = useState(false);
+  const [isDisasterMenuOpen, setIsDisasterMenuOpen] = useState(false);
+  const [isEEWOverlayOpen, setIsEEWOverlayOpen] = useState(false);
+  const [isPublicMovementOpen, setIsPublicMovementOpen] = useState(false);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
+  const iframeRef = useRef<HTMLIFrameElement | null>(null);
+  const spokenRef = useRef<string | null>(null);
 
-  // Handle Emergency Voice Announcement on Admin Panel ONLY
-  useEffect(() => {
-    if (isEmergency) {
-      const isEarthquake = emergencyPayload?.disasterType === 'EARTHQUAKE' || emergencyPayload?.title?.toLowerCase().includes('earthquake');
-      if (isEarthquake) {
-        speakEmergency(
-          'Attention. Earthquake detected. Evacuate immediately to open ground. Remain calm and follow emergency instructions.'
-        );
-      } else {
-        speakEmergency();
-      }
-    } else {
-      stopEmergencySpeech();
-      setAutoTriggerInfo(null);
-    }
+  const active = (['live', 'drill'] as IncidentMode[])
+    .map((m) => incidents[m])
+    .filter((i): i is Incident => Boolean(i && i.state === 'active'));
+  const primary = active[0] || null;
 
-    return () => {
-      stopEmergencySpeech();
-    };
-  }, [isEmergency, emergencyPayload]);
-
-  // Toast Helper
   const addToast = useCallback((type: 'success' | 'error', message: string) => {
-    const id = Date.now().toString() + Math.random().toString().substring(2, 5);
+    const id = `${Date.now()}${Math.random().toString().slice(2, 5)}`;
     setToasts((prev) => [...prev, { id, type, message }]);
   }, []);
 
-  const handleDismissToast = useCallback((id: string) => {
-    setToasts((prev) => prev.filter((t) => t.id !== id));
-  }, []);
-
-  // Single Reusable triggerSOS Function (used by both Manual Raise SOS & Automatic Earthquake Detection)
-  const triggerSOS = useCallback(
-    (disasterType: string = 'OVERCROWDING', lat: number | null = null, lon: number | null = null, autoReason?: string) => {
-      const success = raiseSOS({
-        disasterType,
-        latitude: lat,
-        longitude: lon,
-      });
-
-      if (success) {
-        if (autoReason) {
-          setAutoTriggerInfo(`Automatic SOS Triggered • Reason: ${autoReason}`);
-          addToast('success', `Automatic SOS Triggered: ${autoReason}`);
-        } else {
-          addToast('success', 'Emergency Alert Broadcasted');
-        }
-      } else {
-        addToast('error', 'Unable to reach server.');
-      }
+  const report = useCallback(
+    (result: CommandResult, success: string) => {
+      if (result.ok) addToast('success', result.changed === false ? 'Already in that state. Nothing changed.' : success);
+      else addToast('error', ERROR_TEXT[result.error || ''] || `Command failed (${result.error}).`);
     },
-    [raiseSOS, addToast]
+    [addToast],
   );
 
-  // Subscribe to SEISMOS EEW_FLAG_E from the Earthquake simulation iframe
+  // Announce each new alert once, using the same text the screens show.
   useEffect(() => {
-    const handleMessage = (event: MessageEvent) => {
-      const payload = event.data;
-      if (payload?.type !== 'EEW_FLAG_E') {
-        return;
-      }
+    if (!primary) {
+      spokenRef.current = null;
+      stopEmergencySpeech();
+      return;
+    }
+    if (spokenRef.current === primary.id) return;
+    spokenRef.current = primary.id;
+    speakEmergency(`${primary.mode === 'drill' ? 'This is a drill. ' : ''}${primary.message.speech}`);
+  }, [primary]);
 
-      if (payload.value === true) {
-        // Automatically trigger SOS with EARTHQUAKE disaster payload
-        if (typeof window !== 'undefined' && 'geolocation' in navigator) {
-          navigator.geolocation.getCurrentPosition(
-            (pos) => {
-              triggerSOS('EARTHQUAKE', pos.coords.latitude, pos.coords.longitude, 'Earthquake Detection');
-            },
-            () => {
-              triggerSOS('EARTHQUAKE', null, null, 'Earthquake Detection');
-            },
-            { timeout: 3000 }
-          );
-        } else {
-          triggerSOS('EARTHQUAKE', null, null, 'Earthquake Detection');
-        }
-      }
+  useEffect(() => () => stopEmergencySpeech(), []);
+
+  // The SEISMOS simulator may only start drills, and only from our own iframe.
+  useEffect(() => {
+    const handleMessage = async (event: MessageEvent) => {
+      if (event.origin !== window.location.origin || event.source !== iframeRef.current?.contentWindow) return;
+      if (event.data?.type !== 'EEW_FLAG_E' || event.data.value !== true) return;
+      const result = await raiseIncident('EARTHQUAKE', 'drill', 'seismos-drill');
+      if (result.changed) report(result, 'Simulator started an earthquake drill.');
+      else if (!result.ok) report(result, '');
     };
-
     window.addEventListener('message', handleMessage);
+    return () => window.removeEventListener('message', handleMessage);
+  }, [raiseIncident, report]);
 
-    return () => {
-      window.removeEventListener('message', handleMessage);
-    };
-  }, [triggerSOS]);
-
-  // Handle "Raise SOS" button click (Manual Flow)
-  const handleRaiseSOSClick = () => {
-    if (!isConnected) {
-      addToast('error', 'Unable to reach server.');
-      return;
-    }
-    setIsModalOpen(true);
-  };
-
-  // Handle manual modal confirmation
-  const handleConfirmSOS = () => {
+  const handleConfirm = async (hazard: Hazard, mode: IncidentMode) => {
     setIsModalOpen(false);
-
-    if (typeof window !== 'undefined' && 'geolocation' in navigator) {
-      navigator.geolocation.getCurrentPosition(
-        (pos) => {
-          triggerSOS('OVERCROWDING', pos.coords.latitude, pos.coords.longitude);
-        },
-        () => {
-          triggerSOS('OVERCROWDING', null, null);
-        },
-        { timeout: 4000, maximumAge: 0 }
-      );
-    } else {
-      triggerSOS('OVERCROWDING', null, null);
-    }
+    report(await raiseIncident(hazard, mode), mode === 'live' ? 'Live alert raised and saved.' : 'Drill started.');
   };
 
-  const handleEarthquakeTrigger = () => {
-    setIsDisasterMenuOpen(false);
-
-    if (!isConnected) {
-      addToast('error', 'Unable to reach server.');
-      return;
-    }
-
-    setIsEEWOverlayOpen(true);
-    addToast('success', 'Earthquake simulation started');
-  };
-
-  const handleCancelSOS = () => {
-    setIsModalOpen(false);
-  };
-
-  // Handle "Clear SOS" action
-  const handleClearSOSClick = () => {
-    const success = clearSOS();
-    if (success) {
-      setAutoTriggerInfo(null);
-      addToast('success', 'Emergency Alert Cleared');
-    } else {
-      addToast('error', 'Unable to reach server.');
-    }
+  const handleClear = async (incident: Incident) => {
+    report(await clearIncident(incident.id), incident.mode === 'live' ? 'Live alert cleared.' : 'Drill ended.');
   };
 
   return (
     <div className="h-screen w-screen bg-slate-950 text-slate-100 flex flex-col overflow-hidden font-sans select-none">
-      {/* Toast Notifications */}
-      <Toast toasts={toasts} onDismiss={handleDismissToast} />
+      <Toast toasts={toasts} onDismiss={(id) => setToasts((prev) => prev.filter((t) => t.id !== id))} />
 
-      {/* SOS Confirmation Modal */}
-      <ConfirmationModal
-        isOpen={isModalOpen}
-        onCancel={handleCancelSOS}
-        onConfirm={handleConfirmSOS}
-      />
-
-      {/* Disaster Detection Menu Overlay Modal */}
+      <ConfirmationModal isOpen={isModalOpen} onCancel={() => setIsModalOpen(false)} onConfirm={handleConfirm} />
       <DisasterDetectionModal
         isOpen={isDisasterMenuOpen}
         onClose={() => setIsDisasterMenuOpen(false)}
-        onEarthquakeTrigger={handleEarthquakeTrigger}
+        onEarthquakeTrigger={() => {
+          setIsDisasterMenuOpen(false);
+          setIsEEWOverlayOpen(true);
+        }}
       />
+      <PublicMovementModal isOpen={isPublicMovementOpen} onClose={() => setIsPublicMovementOpen(false)} />
 
-      {/* Public Movement YOLO People Counter Modal View */}
-      <PublicMovementModal
-        isOpen={isPublicMovementOpen}
-        onClose={() => setIsPublicMovementOpen(false)}
-      />
-
-      {/* 1. Dashboard Header */}
       <Header
         isConnected={isConnected}
+        venueName={venue?.name}
         onDisasterDetectionClick={() => setIsDisasterMenuOpen(true)}
+        onSignOut={() => onSignOut()}
       />
 
-      {/* Automatic SOS Trigger Informational Banner */}
-      {autoTriggerInfo && isEmergency && (
-        <div className="bg-amber-950/90 border-b border-amber-500/40 px-6 py-2 flex items-center space-x-2 text-xs font-mono text-amber-200 animate-pulse shrink-0">
-          <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
-          <span className="font-bold">{autoTriggerInfo}</span>
+      {venue?.isExample && (
+        <div className="bg-slate-800 px-6 py-1.5 text-[11px] text-slate-300 shrink-0">
+          Example venue settings are loaded. Replace <code>server/config/venue.json</code> with your venue's approved
+          instructions and assembly points before a real event.
         </div>
       )}
 
-      {/* 2. Control Action Toolbar */}
+      {active.map((incident) => {
+        const delivery = receipts[incident.id];
+        const isLive = incident.mode === 'live';
+        return (
+          <div
+            key={incident.id}
+            className={`px-6 py-2 flex flex-wrap items-center gap-3 text-xs border-b shrink-0 ${
+              isLive ? 'bg-red-950/90 border-red-600/50 text-red-100' : 'bg-amber-950/90 border-amber-500/40 text-amber-100'
+            }`}
+          >
+            <AlertTriangle className="w-4 h-4 shrink-0" />
+            <span className="font-bold uppercase">{isLive ? 'Live alert' : 'Drill'}</span>
+            <span>
+              {incident.message.title} · raised by {incident.raisedBy} at {new Date(incident.raisedAt).toLocaleTimeString()}
+              {incident.source === 'seismos-drill' && ' from the earthquake simulator'}
+            </span>
+            {delivery && (
+              <span className="font-mono">
+                received {delivery.received} · shown {delivery.rendered}
+              </span>
+            )}
+            <button
+              onClick={() => handleClear(incident)}
+              className="ml-auto inline-flex items-center gap-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 px-3 py-1 font-bold text-white"
+            >
+              <CheckCircle2 className="w-4 h-4" />
+              {isLive ? 'Clear alert' : 'End drill'}
+            </button>
+          </div>
+        );
+      })}
+
       <ControlButtons
-        onRaiseSOSClick={handleRaiseSOSClick}
-        onClearSOSClick={handleClearSOSClick}
+        onRaiseSOSClick={() => (isConnected ? setIsModalOpen(true) : addToast('error', ERROR_TEXT.not_connected))}
+        onClearSOSClick={() => primary && handleClear(primary)}
         onPublicMovementClick={() => setIsPublicMovementOpen(true)}
-        isEmergencyActive={isEmergency}
+        isEmergencyActive={Boolean(primary)}
       />
 
-      {/* 3. Central Viewport (Heatmap + Join QR Panel + Digital Billboard Link + Connected Devices Panel) */}
       <div className="flex-1 p-4 md:p-6 grid grid-cols-1 lg:grid-cols-4 gap-4 min-h-0 bg-slate-950">
-        {/* Heatmap Viewport (Occupies 3 out of 4 columns on large screens) */}
         <div className="lg:col-span-3 flex flex-col min-h-0">
           <HeatmapPanel />
         </div>
-
-        {/* Right Side Control Cards: Join Event QR Code + Digital Billboard Link + Connected Attendee Devices */}
         <div className="flex flex-col gap-4 min-h-0 overflow-y-auto">
           <QRCodePanel />
           <BillboardPanel />
-          <ConnectedDevicesPanel
-            devicesList={devicesList}
-            connectedDevices={connectedDevices}
-          />
+          <ConnectedDevicesPanel devices={devices} receipts={primary ? receipts[primary.id] || null : null} />
         </div>
       </div>
 
-      {/* 4. Telemetry & Status Panel (Footer) */}
       <StatusPanel
         isConnected={isConnected}
-        connectedDevices={connectedDevices}
+        connectedDevices={devices.length}
         crowdCount={crowdCount}
-        venueCapacity={venueCapacity}
+        venueCapacity={venue?.capacity ?? 0}
         crowdStatus={crowdStatus}
       />
 
-      {/* SEISMOS EEW Simulation Overlay */}
       {isEEWOverlayOpen && (
         <div className="fixed inset-0 z-[70] bg-slate-950/90 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="w-full max-w-6xl h-[92vh] bg-slate-900 border border-cyan-500/30 rounded-3xl overflow-hidden shadow-2xl shadow-cyan-950/40 flex flex-col">
+          <div className="w-full max-w-6xl h-[92vh] bg-slate-900 border border-amber-500/30 rounded-3xl overflow-hidden shadow-2xl flex flex-col">
             <div className="flex items-center justify-between px-4 py-3 border-b border-slate-700 bg-slate-950/80">
               <div>
-                <p className="text-[10px] uppercase tracking-[0.3em] text-cyan-300">Earthquake Early Warning</p>
-                <h3 className="text-lg font-bold text-white">SEISMOS Live Simulation</h3>
+                <p className="text-[10px] uppercase tracking-[0.3em] text-amber-300">Drill only · simulated data</p>
+                <h3 className="text-lg font-bold text-white">SEISMOS earthquake simulator</h3>
               </div>
               <button
                 type="button"
@@ -269,12 +230,7 @@ export const Dashboard: React.FC = () => {
                 Close
               </button>
             </div>
-
-            <iframe
-              src="/eew.html"
-              title="Earthquake Early Warning Simulation"
-              className="w-full h-full border-0 bg-slate-950"
-            />
+            <iframe ref={iframeRef} src="/eew.html" title="Earthquake simulator (drill only)" className="w-full h-full border-0 bg-slate-950" />
           </div>
         </div>
       )}

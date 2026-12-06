@@ -4,12 +4,16 @@ import type { CrowdStatus } from '../hooks/useSocket';
 
 interface AttendeeWaitingScreenProps {
   isConnected: boolean;
+  venueName?: string;
+  isDrillAudience?: boolean;
   crowdCount: number;
   crowdStatus: CrowdStatus;
 }
 
 export const AttendeeWaitingScreen: React.FC<AttendeeWaitingScreenProps> = ({
   isConnected,
+  venueName,
+  isDrillAudience,
   crowdCount,
   crowdStatus,
 }) => {
@@ -73,11 +77,18 @@ export const AttendeeWaitingScreen: React.FC<AttendeeWaitingScreenProps> = ({
         </div>
 
         <h1 className="text-3xl font-extrabold text-white tracking-tight mb-2">
-          You are currently safe.
+          {isConnected ? 'No active alerts' : 'Connection lost'}
         </h1>
         <p className="text-base text-slate-400 max-w-xs font-medium">
-          {isConnected ? 'Waiting for emergency instructions...' : 'Attempting to reconnect...'}
+          {isConnected
+            ? `Keep this page open${venueName ? ` at ${venueName}` : ''}. Safety instructions will appear here.`
+            : 'Reconnecting. Alerts cannot reach this screen until it is back online. Follow staff instructions.'}
         </p>
+        {isDrillAudience && (
+          <p className="mt-4 rounded-full bg-amber-500/20 border border-amber-500/40 px-3 py-1 text-xs font-bold text-amber-300">
+            Drill channel: this screen only shows practice alerts
+          </p>
+        )}
       </main>
 
       {/* Bottom Telemetry Cards */}

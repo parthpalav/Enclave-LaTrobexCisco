@@ -589,8 +589,8 @@ function updateFlagE(simT, m){
     // 1) DOM CustomEvent — for any script sharing this page/context
     window.dispatchEvent(new CustomEvent('eew:flagE', { detail: payload }));
     // 2) postMessage — for a parent page / different frame hosting the alert model
-    try{ window.parent.postMessage({ type: 'EEW_FLAG_E', ...payload }, '*'); }catch(e){}
-    try{ window.postMessage({ type: 'EEW_FLAG_E', ...payload }, '*'); }catch(e){}
+    try{ window.parent.postMessage({ type: 'EEW_FLAG_E', drill: true, ...payload }, window.location.origin); }catch(e){}
+    try{ window.postMessage({ type: 'EEW_FLAG_E', drill: true, ...payload }, window.location.origin); }catch(e){}
   }
 
   // on-screen indicator so the flag's behavior is visible during a live demo

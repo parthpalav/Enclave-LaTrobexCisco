@@ -1,178 +1,209 @@
 import { useEffect, useState, useCallback, useRef } from 'react';
 import { io, Socket } from 'socket.io-client';
+import { getDeviceId, randomId, relayBase } from '../services/relay';
 
 export type CrowdStatus = 'SAFE' | 'WARNING' | 'DANGER';
+export type Hazard = 'OVERCROWDING' | 'EARTHQUAKE' | 'FIRE' | 'GENERAL';
+export type IncidentMode = 'live' | 'drill';
+export type ClientType = 'operator' | 'attendee' | 'billboard';
+
+export interface AssemblyPoint {
+  id: string;
+  name: string;
+  latitude: number;
+  longitude: number;
+  accessible?: boolean;
+  note?: string;
+}
+
+export interface HelpContact {
+  label: string;
+  phone: string;
+}
+
+export interface VenueInfo {
+  id: string;
+  name: string;
+  isExample: boolean;
+  capacity: number;
+  assemblyPoints: AssemblyPoint[];
+  helpContact: HelpContact | null;
+}
+
+export interface IncidentMessage {
+  title: string;
+  headline: string;
+  body: string;
+  detail: string;
+  speech: string;
+  venueName: string;
+  assemblyPoint: AssemblyPoint | null;
+  helpContact: HelpContact | null;
+}
+
+export interface Incident {
+  id: string;
+  venueId: string;
+  revision: number;
+  state: 'active' | 'cleared';
+  mode: IncidentMode;
+  hazard: Hazard;
+  source: 'manual' | 'seismos-drill';
+  raisedBy: string;
+  raisedAt: string;
+  clearedBy: string | null;
+  clearedAt: string | null;
+  message: IncidentMessage;
+}
 
 export interface DeviceInfo {
   id: string;
-  name: string;
+  deviceId: string;
+  clientType: 'attendee' | 'billboard';
+  audience: IncidentMode;
   connectedAt: string;
 }
 
-export interface EmergencyPayload {
-  title: string;
-  message: string;
-  disasterType?: string;
-  latitude?: number | null;
-  longitude?: number | null;
-  timestamp: string;
+export interface ReceiptSummary {
+  incidentId: string;
+  received: number;
+  rendered: number;
+  byType: Record<string, { received: number; rendered: number }>;
 }
 
-export interface RaiseSOSOptions {
-  disasterType?: string;
-  latitude?: number | null;
-  longitude?: number | null;
+export interface CommandResult {
+  ok: boolean;
+  error?: string;
+  changed?: boolean;
+  incident?: Incident;
 }
 
-export interface UseSocketReturn {
-  isConnected: boolean;
-  connectedDevices: number;
-  devicesList: DeviceInfo[];
-  crowdCount: number;
-  crowdStatus: CrowdStatus;
-  venueCapacity: number;
-  isEmergency: boolean;
-  emergencyPayload: EmergencyPayload | null;
-  raiseSOS: (options?: RaiseSOSOptions) => boolean;
-  raiseEarthquake: () => boolean;
-  clearSOS: () => boolean;
+export interface UseSocketOptions {
+  clientType: ClientType;
+  audience?: IncidentMode;
+  token?: string | null;
+  onUnauthorized?: () => void;
 }
 
-// Automatically resolve server host dynamically based on current window location
-const getSocketUrl = () => {
-  if (import.meta.env.VITE_SOCKET_URL) {
-    return import.meta.env.VITE_SOCKET_URL;
-  }
-  const hostname = typeof window !== 'undefined' && window.location.hostname ? window.location.hostname : 'localhost';
-  return `http://${hostname}:5001`;
-};
+type IncidentsByMode = Record<IncidentMode, Incident | null>;
 
-export function useSocket(): UseSocketReturn {
-  const [isConnected, setIsConnected] = useState<boolean>(false);
-  const [connectedDevices, setConnectedDevices] = useState<number>(0);
-  const [devicesList, setDevicesList] = useState<DeviceInfo[]>([]);
-  const [crowdCount, setCrowdCount] = useState<number>(0);
+const COMMAND_TIMEOUT_MS = 5000;
+const socketUrl = (import.meta.env.VITE_SOCKET_URL as string | undefined) || relayBase || undefined;
+
+export function useSocket({ clientType, audience = 'live', token = null, onUnauthorized }: UseSocketOptions) {
+  const [isConnected, setIsConnected] = useState(false);
+  const [venue, setVenue] = useState<VenueInfo | null>(null);
+  const [incidents, setIncidents] = useState<IncidentsByMode>({ live: null, drill: null });
+  const [devices, setDevices] = useState<DeviceInfo[]>([]);
+  const [receipts, setReceipts] = useState<Record<string, ReceiptSummary>>({});
+  const [crowdCount, setCrowdCount] = useState(0);
   const [crowdStatus, setCrowdStatus] = useState<CrowdStatus>('SAFE');
-  const [isEmergency, setIsEmergency] = useState<boolean>(false);
-  const [emergencyPayload, setEmergencyPayload] = useState<EmergencyPayload | null>(null);
 
-  const venueCapacity = 100;
   const socketRef = useRef<Socket | null>(null);
+  const unauthorizedRef = useRef(onUnauthorized);
+  unauthorizedRef.current = onUnauthorized;
 
   useEffect(() => {
-    const socketUrl = getSocketUrl();
-    const socket = io(socketUrl, {
-      autoConnect: true,
-      transports: ['websocket', 'polling'],
-      reconnectionAttempts: Infinity,
-      reconnectionDelay: 1000,
-    });
+    if (clientType === 'operator' && !token) return;
 
+    const socket = io(socketUrl, {
+      transports: ['websocket', 'polling'],
+      reconnectionDelay: 1000,
+      auth: clientType === 'operator' ? { token } : { clientType, audience, deviceId: getDeviceId() },
+    });
     socketRef.current = socket;
 
-    // Connection events
-    socket.on('connect', () => {
-      setIsConnected(true);
-    });
+    const acknowledge = (incident: Incident) => {
+      if (clientType !== 'operator' && incident.state === 'active') {
+        socket.emit('incident:receipt', { incidentId: incident.id, stage: 'received' });
+      }
+    };
 
-    socket.on('disconnect', () => {
+    // Ignore anything older than what we already hold, so late or reordered
+    // messages can never resurrect a cleared alert or hide a new one.
+    const apply = (incident: Incident) => {
+      setIncidents((prev) => {
+        const held = prev[incident.mode];
+        if (held && held.revision >= incident.revision) return prev;
+        return { ...prev, [incident.mode]: incident };
+      });
+      acknowledge(incident);
+    };
+
+    socket.on('connect', () => setIsConnected(true));
+    socket.on('disconnect', () => setIsConnected(false));
+    socket.on('connect_error', (err) => {
       setIsConnected(false);
-    });
-
-    socket.on('connect_error', () => {
-      setIsConnected(false);
-    });
-
-    // Telemetry events
-    socket.on('device-count', (count: number) => {
-      if (typeof count === 'number' && !isNaN(count)) {
-        setConnectedDevices(count);
+      if (err.message === 'unauthorized' || err.message === 'wrong_venue') {
+        socket.disconnect();
+        unauthorizedRef.current?.();
       }
     });
 
-    socket.on('devices-list', (list: DeviceInfo[]) => {
-      if (Array.isArray(list)) {
-        setDevicesList(list);
-      }
+    socket.on('session', (session: { venue: VenueInfo }) => setVenue(session.venue));
+    socket.on('incident-snapshot', (list: Incident[]) => {
+      // The snapshot is authoritative: it replaces whatever this screen held before reconnecting.
+      const next: IncidentsByMode = { live: null, drill: null };
+      for (const incident of list) next[incident.mode] = incident;
+      setIncidents(next);
+      list.forEach(acknowledge);
     });
+    socket.on('incident', apply);
+    socket.on('devices', (list: DeviceInfo[]) => Array.isArray(list) && setDevices(list));
+    socket.on('incident-receipts', (summary: ReceiptSummary) =>
+      setReceipts((prev) => ({ ...prev, [summary.incidentId]: summary })),
+    );
 
     socket.on('crowd-count', (count: number) => {
-      if (typeof count === 'number' && !isNaN(count)) {
-        setCrowdCount(count);
-      }
+      if (typeof count === 'number' && !Number.isNaN(count)) setCrowdCount(count);
     });
-
     socket.on('crowd-status', (status: string) => {
-      const upperStatus = String(status).toUpperCase();
-      if (upperStatus === 'SAFE' || upperStatus === 'WARNING' || upperStatus === 'DANGER') {
-        setCrowdStatus(upperStatus as CrowdStatus);
-      }
-    });
-
-    // Emergency events
-    socket.on('sos-alert', (payload: EmergencyPayload) => {
-      setIsEmergency(true);
-      setEmergencyPayload(payload || {
-        title: 'Emergency',
-        message: 'Overcrowding detected. Proceed calmly to the nearest exit.',
-        disasterType: 'OVERCROWDING',
-        latitude: null,
-        longitude: null,
-        timestamp: new Date().toISOString(),
-      });
-    });
-
-    socket.on('clear-alert', () => {
-      setIsEmergency(false);
-      setEmergencyPayload(null);
+      const upper = String(status).toUpperCase();
+      if (upper === 'SAFE' || upper === 'WARNING' || upper === 'DANGER') setCrowdStatus(upper);
     });
 
     return () => {
       socket.disconnect();
       socketRef.current = null;
     };
-  }, []);
+  }, [clientType, audience, token]);
 
-  const raiseSOS = useCallback((options?: RaiseSOSOptions): boolean => {
-    if (socketRef.current && socketRef.current.connected) {
-      socketRef.current.emit('raise-sos', {
-        disasterType: options?.disasterType || 'OVERCROWDING',
-        latitude: typeof options?.latitude === 'number' ? options.latitude : null,
-        longitude: typeof options?.longitude === 'number' ? options.longitude : null,
-        timestamp: new Date().toISOString(),
+  const command = useCallback((event: string, data: Record<string, unknown>): Promise<CommandResult> => {
+    const socket = socketRef.current;
+    if (!socket || !socket.connected) return Promise.resolve({ ok: false, error: 'not_connected' });
+    return new Promise((resolve) => {
+      socket.timeout(COMMAND_TIMEOUT_MS).emit(event, data, (err: Error | null, res: CommandResult) => {
+        resolve(err ? { ok: false, error: 'no_acknowledgement' } : res);
       });
-      return true;
-    }
-    return false;
+    });
   }, []);
 
-  const raiseEarthquake = useCallback((): boolean => {
-    if (socketRef.current && socketRef.current.connected) {
-      socketRef.current.emit('raise-earthquake');
-      return true;
-    }
-    return false;
+  const raiseIncident = useCallback(
+    (hazard: Hazard, mode: IncidentMode, source: Incident['source'] = 'manual') =>
+      command('incident:raise', { hazard, mode, source, requestId: randomId() }),
+    [command],
+  );
+
+  const clearIncident = useCallback((incidentId: string) => command('incident:clear', { incidentId }), [command]);
+
+  const reportRendered = useCallback((incident: Incident) => {
+    socketRef.current?.emit('incident:receipt', { incidentId: incident.id, stage: 'rendered' });
   }, []);
 
-  const clearSOS = useCallback((): boolean => {
-    if (socketRef.current && socketRef.current.connected) {
-      socketRef.current.emit('clear-sos');
-      return true;
-    }
-    return false;
-  }, []);
+  const ownIncident = incidents[audience];
+  const activeIncident = ownIncident && ownIncident.state === 'active' ? ownIncident : null;
 
   return {
     isConnected,
-    connectedDevices,
-    devicesList,
+    venue,
+    incidents,
+    activeIncident,
+    devices,
+    receipts,
     crowdCount,
     crowdStatus,
-    venueCapacity,
-    isEmergency,
-    emergencyPayload,
-    raiseSOS,
-    raiseEarthquake,
-    clearSOS,
+    raiseIncident,
+    clearIncident,
+    reportRendered,
   };
 }

@@ -35,3 +35,4 @@ dist/
 # Local secrets and runtime state
 .env
 server/data/
+.claude/launch.json

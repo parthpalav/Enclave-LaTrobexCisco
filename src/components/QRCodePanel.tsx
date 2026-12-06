@@ -1,11 +1,10 @@
+import { publicUrl } from '../services/relay';
 import React from 'react';
 import { QRCodeSVG } from 'qrcode.react';
 import { QrCode, ExternalLink } from 'lucide-react';
 
 export const QRCodePanel: React.FC = () => {
-  const hostname = typeof window !== 'undefined' && window.location.hostname ? window.location.hostname : 'localhost';
-  const port = typeof window !== 'undefined' && window.location.port ? window.location.port : '5173';
-  const displayUrl = `http://${hostname}:${port}/display`;
+  const displayUrl = publicUrl('/display');
 
   return (
     <div className="bg-slate-900/90 border border-slate-800 p-4 rounded-2xl flex flex-col items-center justify-center text-center shadow-lg relative overflow-hidden group">
@@ -37,6 +36,14 @@ export const QRCodePanel: React.FC = () => {
       >
         <span>{displayUrl}</span>
         <ExternalLink className="w-3 h-3" />
+      </a>
+      <a
+        href={publicUrl('/display?audience=drill')}
+        target="_blank"
+        rel="noopener noreferrer"
+        className="mt-2 text-[11px] text-amber-300 hover:text-amber-200 underline"
+      >
+        Open a drill-channel screen
       </a>
     </div>
   );
