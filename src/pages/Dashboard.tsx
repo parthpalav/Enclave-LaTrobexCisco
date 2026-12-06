@@ -15,7 +15,7 @@ import { QRCodePanel } from '../components/QRCodePanel';
 import { BillboardPanel } from '../components/BillboardPanel';
 import { ConnectedDevicesPanel } from '../components/ConnectedDevicesPanel';
 import { OperatorLogin } from '../components/OperatorLogin';
-import { getOperatorToken, setOperatorToken } from '../services/relay';
+import { getOperatorToken, randomId, setOperatorToken } from '../services/relay';
 import { speakEmergency, stopEmergencySpeech } from '../utils/speech';
 
 const ERROR_TEXT: Record<string, string> = {
@@ -25,7 +25,12 @@ const ERROR_TEXT: Record<string, string> = {
   forbidden: 'This session is not allowed to do that. Sign in again.',
   simulator_must_be_drill: 'The simulator can only start drills.',
   not_found: 'That alert no longer exists.',
+  request_id_reused: 'That retry did not match the original command. Start the action again.',
+  nothing_to_replace: 'The alert you meant to replace has already ended. Raise the new alert again.',
 };
+
+// Retries after a lost acknowledgement must reuse the request id, so the relay applies the action at most once.
+const RETRYABLE = new Set(['no_acknowledgement', 'not_connected']);
 
 export const Dashboard: React.FC = () => {
   const [token, setToken] = useState<string | null>(() => getOperatorToken());
@@ -71,6 +76,7 @@ const OperatorConsole: React.FC<OperatorConsoleProps> = ({ token, onSignOut }) =
   const [isPublicMovementOpen, setIsPublicMovementOpen] = useState(false);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
+  const pendingRef = useRef<{ key: string; requestId: string } | null>(null);
   const spokenRef = useRef<string | null>(null);
 
   const active = (['live', 'drill'] as IncidentMode[])
@@ -85,11 +91,21 @@ const OperatorConsole: React.FC<OperatorConsoleProps> = ({ token, onSignOut }) =
 
   const report = useCallback(
     (result: CommandResult, success: string) => {
-      if (result.ok) addToast('success', result.changed === false ? 'Already in that state. Nothing changed.' : success);
+      if (result.ok && result.superseded) addToast('error', 'That command was already applied, but a newer change has replaced it since.');
+      else if (result.ok) addToast('success', result.changed === false ? 'Already in that state. Nothing changed.' : success);
       else addToast('error', ERROR_TEXT[result.error || ''] || `Command failed (${result.error}).`);
     },
     [addToast],
   );
+
+  /** Same action, same request id until the relay gives a definite answer. */
+  const attempt = useCallback(async (key: string, send: (requestId: string) => Promise<CommandResult>) => {
+    const requestId = pendingRef.current?.key === key ? pendingRef.current.requestId : randomId();
+    pendingRef.current = { key, requestId };
+    const result = await send(requestId);
+    if (!RETRYABLE.has(result.error || '')) pendingRef.current = null;
+    return result;
+  }, []);
 
   // Announce each new alert once, using the same text the screens show.
   useEffect(() => {
@@ -110,7 +126,7 @@ const OperatorConsole: React.FC<OperatorConsoleProps> = ({ token, onSignOut }) =
     const handleMessage = async (event: MessageEvent) => {
       if (event.origin !== window.location.origin || event.source !== iframeRef.current?.contentWindow) return;
       if (event.data?.type !== 'EEW_FLAG_E' || event.data.value !== true) return;
-      const result = await raiseIncident('EARTHQUAKE', 'drill', 'seismos-drill');
+      const result = await raiseIncident('EARTHQUAKE', 'drill', { source: 'seismos-drill' });
       if (result.changed) report(result, 'Simulator started an earthquake drill.');
       else if (!result.ok) report(result, '');
     };
@@ -118,13 +134,25 @@ const OperatorConsole: React.FC<OperatorConsoleProps> = ({ token, onSignOut }) =
     return () => window.removeEventListener('message', handleMessage);
   }, [raiseIncident, report]);
 
-  const handleConfirm = async (hazard: Hazard, mode: IncidentMode) => {
+  const handleConfirm = async (hazard: Hazard, mode: IncidentMode, replaces?: string) => {
     setIsModalOpen(false);
-    report(await raiseIncident(hazard, mode), mode === 'live' ? 'Live alert raised and saved.' : 'Drill started.');
+    const result = await attempt(`raise:${mode}:${hazard}:${replaces || ''}`, (requestId) =>
+      raiseIncident(hazard, mode, { requestId, replaces }),
+    );
+    if (result.error === 'active_incident_exists' && result.incident) {
+      const current = result.incident;
+      const label = mode === 'live' ? 'live alert' : 'drill';
+      if (window.confirm(`A ${current.message.title} ${label} is active. Replace it with the new alert?`)) {
+        return handleConfirm(hazard, mode, current.id);
+      }
+      return addToast('error', `Kept the active ${label}. Nothing changed.`);
+    }
+    report(result, mode === 'live' ? 'Live alert raised and saved.' : 'Drill started.');
   };
 
   const handleClear = async (incident: Incident) => {
-    report(await clearIncident(incident.id), incident.mode === 'live' ? 'Live alert cleared.' : 'Drill ended.');
+    const result = await attempt(`clear:${incident.id}`, (requestId) => clearIncident(incident.id, requestId));
+    report(result, incident.mode === 'live' ? 'Live alert cleared.' : 'Drill ended.');
   };
 
   return (
@@ -174,7 +202,7 @@ const OperatorConsole: React.FC<OperatorConsoleProps> = ({ token, onSignOut }) =
             </span>
             {delivery && (
               <span className="font-mono">
-                received {delivery.received} · shown {delivery.rendered}
+                {delivery.revision === incident.revision ? `received ${delivery.received} · shown ${delivery.rendered}` : 'waiting for screens'}
               </span>
             )}
             <button

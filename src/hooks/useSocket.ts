@@ -77,6 +77,8 @@ export interface DeviceInfo {
 
 export interface ReceiptSummary {
   incidentId: string;
+  revision: number;
+  state: Incident['state'];
   received: number;
   rendered: number;
   byType: Record<string, { received: number; rendered: number }>;
@@ -86,7 +88,17 @@ export interface CommandResult {
   ok: boolean;
   error?: string;
   changed?: boolean;
+  /** The retried request had already committed, but a newer change has replaced it since. */
+  superseded?: boolean;
   incident?: Incident;
+}
+
+export interface RaiseOptions {
+  source?: Incident['source'];
+  /** Reuse the same id when retrying the same action, so the relay applies it at most once. */
+  requestId?: string;
+  /** Id of the active incident this one deliberately replaces. */
+  replaces?: string;
 }
 
 export interface UseSocketOptions {
@@ -110,6 +122,7 @@ export function useSocket({ clientType, audience = 'live', token = null, onUnaut
   const [crowd, setCrowd] = useState<CrowdState | null>(null);
 
   const socketRef = useRef<Socket | null>(null);
+  const renderedRef = useRef(new Set<string>());
   const unauthorizedRef = useRef(onUnauthorized);
   unauthorizedRef.current = onUnauthorized;
 
@@ -123,9 +136,13 @@ export function useSocket({ clientType, audience = 'live', token = null, onUnaut
     });
     socketRef.current = socket;
 
+    // Displays confirm every revision they receive, including the clear.
     const acknowledge = (incident: Incident) => {
-      if (clientType !== 'operator' && incident.state === 'active') {
-        socket.emit('incident:receipt', { incidentId: incident.id, stage: 'received' });
+      if (clientType === 'operator') return;
+      socket.emit('incident:receipt', { incidentId: incident.id, revision: incident.revision, stage: 'received' });
+      // After a reconnect the alert stays mounted, so repeat the rendered report it already made.
+      if (renderedRef.current.has(`${incident.id}:${incident.revision}`)) {
+        socket.emit('incident:receipt', { incidentId: incident.id, revision: incident.revision, stage: 'rendered' });
       }
     };
 
@@ -183,15 +200,19 @@ export function useSocket({ clientType, audience = 'live', token = null, onUnaut
   }, []);
 
   const raiseIncident = useCallback(
-    (hazard: Hazard, mode: IncidentMode, source: Incident['source'] = 'manual') =>
-      command('incident:raise', { hazard, mode, source, requestId: randomId() }),
+    (hazard: Hazard, mode: IncidentMode, { source = 'manual', requestId = randomId(), replaces }: RaiseOptions = {}) =>
+      command('incident:raise', { hazard, mode, source, requestId, replaces }),
     [command],
   );
 
-  const clearIncident = useCallback((incidentId: string) => command('incident:clear', { incidentId }), [command]);
+  const clearIncident = useCallback(
+    (incidentId: string, requestId: string = randomId()) => command('incident:clear', { incidentId, requestId }),
+    [command],
+  );
 
   const reportRendered = useCallback((incident: Incident) => {
-    socketRef.current?.emit('incident:receipt', { incidentId: incident.id, stage: 'rendered' });
+    renderedRef.current.add(`${incident.id}:${incident.revision}`);
+    socketRef.current?.emit('incident:receipt', { incidentId: incident.id, revision: incident.revision, stage: 'rendered' });
   }, []);
 
   const ownIncident = incidents[audience];
