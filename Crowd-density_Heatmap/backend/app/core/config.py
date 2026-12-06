@@ -78,7 +78,7 @@ class Settings(BaseSettings):
     yolo_iou: float = Field(default=0.55, ge=0.0, le=1.0)
     yolo_imgsz: int = Field(
         default=1024,
-        description="Higher inference resolution (1024px) for detecting distant crowd faces/bodies.",
+        description="Inference resolution; 1024px helps with distant people.",
     )
     person_class_id: int = Field(default=0, description="COCO class id for 'person'.")
     yolo_max_det: int = Field(

@@ -93,7 +93,7 @@ class YoloDetector:
             else [None] * len(xyxy)
         )
 
-        for (x1, y1, x2, y2), conf, cls, tid in zip(xyxy, confs, classes, ids):
+        for (x1, y1, x2, y2), conf, cls, tid in zip(xyxy, confs, classes, ids, strict=True):
             if cls != self.person_class_id:
                 continue
             detections.append(

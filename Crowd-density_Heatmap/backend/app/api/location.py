@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+
 from fastapi import APIRouter, status
 from pydantic import BaseModel, Field
 
@@ -14,7 +15,9 @@ router = APIRouter(prefix="/location", tags=["location"])
 class LocationUpdate(BaseModel):
     latitude: float = Field(..., description="Latitude coordinate")
     longitude: float = Field(..., description="Longitude coordinate")
-    location: str | None = Field(default=None, description="Optional location description or city name")
+    location: str | None = Field(
+        default=None, description="Optional location description or city name"
+    )
 
 
 # In-memory dynamic location state
@@ -28,7 +31,7 @@ _current_location = {
 
 @router.post("/update", status_code=status.HTTP_200_OK)
 async def update_location(payload: LocationUpdate) -> dict:
-    """Update real-time dynamic location coordinates from browser HTML5 Geolocation or Antigravity client."""
+    """Update the stored location from browser geolocation."""
     global _current_location
     loc_name = payload.location
     if not loc_name:
@@ -40,7 +43,9 @@ async def update_location(payload: LocationUpdate) -> dict:
         "location": loc_name,
         "source": "dynamic_gps",
     }
-    logger.info("Dynamic location updated: %s (%f, %f)", loc_name, payload.latitude, payload.longitude)
+    logger.info(
+        "Dynamic location updated: %s (%f, %f)", loc_name, payload.latitude, payload.longitude
+    )
     return {"status": "ok", "current": _current_location}
 
 

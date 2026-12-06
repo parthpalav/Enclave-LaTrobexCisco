@@ -92,10 +92,6 @@ class AnalyticsComputer:
             min(100.0, max_density * 100.0 * 0.7 + min(people_count, 100) * 0.3), 2
         )
 
-        movement_index = (
-            float(np.mean([m.speed for m in movements])) if movements else 0.0
-        )
-
         return FrameResult(
             people_count=people_count,
             density_score=density_score,
