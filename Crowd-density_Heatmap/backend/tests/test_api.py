@@ -51,3 +51,32 @@ async def test_current_analytics_404_when_unknown(client):
     async with client:
         resp = await client.get(f"{prefix}/analytics/current", params={"camera_id": "nope"})
     assert resp.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_location_is_scoped_timestamped_and_validated(client):
+    import time
+
+    now = time.time()
+    ok = await client.post(
+        "/api/v1/location/update",
+        json={"camera_id": "cam-1", "latitude": -37.72, "longitude": 145.05, "accuracy_m": 12, "captured_at": now},
+    )
+    assert ok.status_code == 200
+    older = await client.post(
+        "/api/v1/location/update",
+        json={"camera_id": "cam-1", "latitude": 1, "longitude": 1, "captured_at": now - 30},
+    )
+    assert older.json()["status"] == "ignored_older"
+
+    cur = await client.get("/api/v1/location/current", params={"camera_id": "cam-1"})
+    assert cur.status_code == 200 and cur.json()["latitude"] == -37.72 and cur.json()["accuracy_m"] == 12
+    assert (await client.get("/api/v1/location/current", params={"camera_id": "cam-2"})).status_code == 404
+
+    bad = await client.post("/api/v1/location/update", json={"camera_id": "cam-1", "latitude": 95, "longitude": 0})
+    assert bad.status_code == 422
+    future = await client.post(
+        "/api/v1/location/update",
+        json={"camera_id": "cam-1", "latitude": 0, "longitude": 0, "captured_at": now + 3600},
+    )
+    assert future.status_code == 422

@@ -1,55 +1,83 @@
-"""Dynamic location management endpoint."""
+"""Camera location reported by an operator's browser.
+
+Each reading is scoped to one camera, carries when it was captured and how
+accurate it was, and expires. Nothing here is a venue-wide "current location":
+a reading only says where one camera's operator device was, and when.
+"""
 
 from __future__ import annotations
 
 import logging
+import threading
+import time
 
-from fastapi import APIRouter, status
+from fastapi import APIRouter, HTTPException, Query, status
 from pydantic import BaseModel, Field
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/location", tags=["location"])
 
+# shortcut: kept in memory for RETENTION_SECONDS and lost on restart;
+# store it in the database if location history is ever needed.
+RETENTION_SECONDS = 3600
+MAX_CLOCK_SKEW_SECONDS = 60
+CAMERA_ID_PATTERN = r"^[A-Za-z0-9_-]{1,64}$"
+
 
 class LocationUpdate(BaseModel):
-    latitude: float = Field(..., description="Latitude coordinate")
-    longitude: float = Field(..., description="Longitude coordinate")
-    location: str | None = Field(
-        default=None, description="Optional location description or city name"
-    )
+    camera_id: str = Field(..., pattern=CAMERA_ID_PATTERN)
+    latitude: float = Field(..., ge=-90, le=90)
+    longitude: float = Field(..., ge=-180, le=180)
+    accuracy_m: float | None = Field(default=None, ge=0, description="GPS accuracy in metres")
+    captured_at: float | None = Field(default=None, description="Epoch seconds of the fix")
+    location: str | None = Field(default=None, max_length=120, description="Optional place name")
 
 
-# In-memory dynamic location state
-_current_location = {
-    "latitude": 0.0,
-    "longitude": 0.0,
-    "location": "Waiting for Dynamic Location",
-    "source": "uninitialized",
-}
+_readings: dict[str, dict] = {}
+_lock = threading.Lock()
+
+
+def _prune(now: float) -> None:
+    for cam_id in [c for c, r in _readings.items() if now - r["captured_at"] > RETENTION_SECONDS]:
+        del _readings[cam_id]
 
 
 @router.post("/update", status_code=status.HTTP_200_OK)
 async def update_location(payload: LocationUpdate) -> dict:
-    """Update the stored location from browser geolocation."""
-    global _current_location
-    loc_name = payload.location
-    if not loc_name:
-        loc_name = f"GPS ({payload.latitude:.4f}, {payload.longitude:.4f})"
-
-    _current_location = {
+    """Store the latest fix for one camera. Older or future-dated fixes are refused."""
+    now = time.time()
+    captured_at = payload.captured_at if payload.captured_at is not None else now
+    if captured_at > now + MAX_CLOCK_SKEW_SECONDS or now - captured_at > RETENTION_SECONDS:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY, "captured_at is outside the accepted window"
+        )
+    reading = {
+        "camera_id": payload.camera_id,
         "latitude": round(payload.latitude, 6),
         "longitude": round(payload.longitude, 6),
-        "location": loc_name,
-        "source": "dynamic_gps",
+        "accuracy_m": payload.accuracy_m,
+        "captured_at": captured_at,
+        "location": payload.location or f"GPS ({payload.latitude:.4f}, {payload.longitude:.4f})",
+        "source": "browser_gps",
     }
-    logger.info(
-        "Dynamic location updated: %s (%f, %f)", loc_name, payload.latitude, payload.longitude
-    )
-    return {"status": "ok", "current": _current_location}
+    with _lock:
+        _prune(now)
+        held = _readings.get(payload.camera_id)
+        if held and held["captured_at"] >= captured_at:
+            return {"status": "ignored_older", "current": held}
+        _readings[payload.camera_id] = reading
+    logger.info("Location for camera '%s' updated (±%s m)", payload.camera_id, payload.accuracy_m)
+    return {"status": "ok", "current": reading}
 
 
 @router.get("/current")
-async def get_current_location() -> dict:
-    """Return the current dynamic location coordinates."""
-    return _current_location
+async def get_current_location(camera_id: str = Query(..., pattern=CAMERA_ID_PATTERN)) -> dict:
+    """Latest unexpired fix for one camera, with its age. 404 when there is none."""
+    now = time.time()
+    with _lock:
+        _prune(now)
+        reading = _readings.get(camera_id)
+    if reading is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "No recent location for this camera")
+    return {**reading, "age_seconds": round(now - reading["captured_at"], 1)}
