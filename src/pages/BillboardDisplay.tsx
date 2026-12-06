@@ -153,11 +153,11 @@ export const BillboardDisplay: React.FC = () => {
             <div className="bg-red-900/70 border border-red-500/60 p-4 rounded-2xl max-w-xl mx-auto space-y-1 shadow-inner">
               <p className="text-xs font-bold text-red-200 uppercase tracking-widest flex items-center justify-center gap-1.5">
                 <MapPin className="w-4 h-4 text-red-300 animate-bounce" />
-                <span>Emergency Reported Location</span>
+                <span>Assembly area</span>
               </p>
 
               <h4 className="text-2xl font-black text-amber-200 tracking-wide uppercase">
-                Australian High Commission
+                {venue?.assemblyPoints[0]?.name ?? 'Follow staff directions'}
               </h4>
             </div>
 
