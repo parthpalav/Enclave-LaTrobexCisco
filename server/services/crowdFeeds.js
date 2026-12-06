@@ -3,10 +3,10 @@
  * dashboard can always tell camera data from simulated data.
  */
 
-/** Polls CrowdVision (FastAPI) for one configured camera. */
+/** Polls CrowdVision for one configured camera. baseUrl includes the API prefix, e.g. http://localhost:8000/api/v1. */
 function startCameraPoll({ baseUrl, cameraId, crowd, logger, intervalMs = 2000, fetchImpl = fetch }) {
   let lastError = null;
-  const url = `${baseUrl.replace(/\/$/, '')}/api/analytics/current?camera_id=${encodeURIComponent(cameraId)}`;
+  const url = `${baseUrl.replace(/\/$/, '')}/analytics/current?camera_id=${encodeURIComponent(cameraId)}`;
 
   const tick = async () => {
     try {
