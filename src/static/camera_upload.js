@@ -2,8 +2,18 @@
 // send frames with it and report what the dashboard actually said.
 (function () {
   const key = (id) => 'crowdflow_token_' + id;
+  const revokedKey = (id) => 'crowdflow_revoked_' + id;
+
+  // After an operator removes this camera, it does not enroll itself again in the background.
+  // Only pressing Start again (allowReenroll) does, which is a deliberate act by whoever holds the device.
+  function allowReenroll(cameraId) {
+    localStorage.removeItem(revokedKey(cameraId));
+  }
 
   async function enroll(cameraId) {
+    if (localStorage.getItem(revokedKey(cameraId))) {
+      throw new Error('An operator removed this camera. Press Start again to enroll it anew.');
+    }
     const saved = localStorage.getItem(key(cameraId));
     if (saved) return saved;
     const res = await fetch('api/enroll', {
@@ -34,10 +44,15 @@
     if (res.status === 401) localStorage.removeItem(key(cameraId));
     let error = 'HTTP ' + res.status;
     try {
-      error = (await res.json()).error || error;
+      const body = await res.json();
+      error = body.error || error;
+      if (body.error === 'revoked') {
+        localStorage.setItem(revokedKey(cameraId), '1');
+        error = 'An operator removed this camera. Press Start again to enroll it anew.';
+      }
     } catch (_) { /* not JSON */ }
     return { ok: false, status: res.status, error };
   }
 
-  window.CameraUpload = { enroll, uploadFrame };
+  window.CameraUpload = { enroll, uploadFrame, allowReenroll };
 })();
