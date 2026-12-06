@@ -12,7 +12,7 @@ RUN bash scripts/fetch_models.sh /app
 COPY config.yaml ./
 COPY data ./data
 COPY src ./src
-RUN useradd -m app && chown -R app /app/data
+RUN useradd -m app && mkdir -p /data && chown -R app /app/data /data
 USER app
 EXPOSE 5002
 HEALTHCHECK --interval=30s --timeout=5s --start-period=60s CMD curl -fsS http://localhost:5002/api/analytics || exit 1

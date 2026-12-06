@@ -25,6 +25,7 @@ iPhone (EpocCam / Camo):
 
 import cv2
 import argparse
+import os
 import time
 import requests
 import socket
@@ -61,16 +62,19 @@ class FrameSender(threading.Thread):
     Sends JPEG frames to the central server in a background thread,
     so camera capture is never blocked by slow network.
     """
-    def __init__(self, server_url: str, cam_id: str, fps: int):
+    def __init__(self, server_url: str, cam_id: str, fps: int, token: str = ""):
         super().__init__(daemon=True)
         self.server_url = server_url
         self.cam_id = cam_id
+        self.last_problem = None
         self.frame_delay = 1.0 / max(1, fps)
         self._pending = None
         self._lock = threading.Lock()
         self._running = True
         self.session = requests.Session()
         self.session.headers.update({"Connection": "keep-alive"})
+        if token:
+            self.session.headers["X-Camera-Token"] = token
         self._consecutive_errors = 0
 
     def push(self, jpeg_bytes: bytes):
@@ -87,13 +91,18 @@ class FrameSender(threading.Thread):
 
             if frame_bytes is not None:
                 try:
-                    self.session.post(
+                    resp = self.session.post(
                         self.server_url,
                         files={"frame": ("frame.jpg", frame_bytes, "image/jpeg")},
                         data={"camera_id": self.cam_id},
                         timeout=5.0,
                         verify=VERIFY_TLS
                     )
+                    # A refused frame is not a delivered frame: report it once per distinct reason.
+                    problem = None if resp.ok else f"HTTP {resp.status_code}: {resp.text[:120]}"
+                    if problem != self.last_problem:
+                        print(f"[CameraNode] Frames refused ({problem})" if problem else "[CameraNode] ✓ Frames accepted")
+                        self.last_problem = problem
                     self._consecutive_errors = 0
                 except Exception:
                     self._consecutive_errors += 1
@@ -115,17 +124,18 @@ class FrameSender(threading.Thread):
 # ──────────────────────────────────────────────
 
 class HeartbeatThread(threading.Thread):
-    def __init__(self, base_url: str, cam_id: str):
+    def __init__(self, base_url: str, cam_id: str, token: str = ""):
         super().__init__(daemon=True)
         self.url = base_url.rstrip("/") + "/api/heartbeat"
         self.cam_id = cam_id
+        self.headers = {"X-Camera-Token": token} if token else {}
         self._running = True
 
     def run(self):
         s = requests.Session()
         while self._running:
             try:
-                s.post(self.url, json={"camera_id": self.cam_id}, timeout=3.0)
+                s.post(self.url, json={"camera_id": self.cam_id}, headers=self.headers, timeout=3.0, verify=VERIFY_TLS)
             except Exception:
                 pass
             time.sleep(5)
@@ -167,6 +177,8 @@ def main():
                         help="Custom camera ID (default: hostname-based)")
     parser.add_argument("--flip",    action="store_true",
                         help="Flip frame horizontally (mirror mode)")
+    parser.add_argument("--token",   type=str, default=os.environ.get("CAMERA_TOKEN", ""),
+                        help="Upload token for this camera id (from POST /api/enroll); or set CAMERA_TOKEN")
     parser.add_argument("--insecure", action="store_true",
                         help="Skip TLS certificate checks (self-signed LAN testing only)")
     args = parser.parse_args()
@@ -187,10 +199,23 @@ def main():
     print(f"  Target FPS : {args.fps}  |  JPEG Quality: {args.quality}")
     print("=" * 55)
 
-    # Verify server reachable
+    # Check the server is reachable AND accepts this camera: a 401 means the token is missing or wrong.
     try:
-        r = requests.get(args.server.rstrip("/") + "/api/analytics", timeout=5, verify=VERIFY_TLS)
-        print(f"[CameraNode] ✓ Server reachable ({r.status_code})")
+        r = requests.post(
+            args.server.rstrip("/") + "/api/heartbeat",
+            json={"camera_id": cam_id},
+            headers={"X-Camera-Token": args.token} if args.token else {},
+            timeout=5,
+            verify=VERIFY_TLS,
+        )
+        if r.status_code == 401:
+            print("[CameraNode] ✗ The control room refused this camera: it needs a valid upload token.")
+            print("  Enroll it (POST /api/enroll with {\"camera_id\": \"%s\"} as an operator) and pass --token." % cam_id)
+            sys.exit(1)
+        if r.status_code not in (200, 404):  # 404 just means not registered yet; the first frame does that
+            print(f"[CameraNode] ✗ Unexpected answer from the control room: HTTP {r.status_code}")
+            sys.exit(1)
+        print("[CameraNode] ✓ Control room reachable and accepts this camera")
     except Exception as e:
         print(f"[CameraNode] ✗ Cannot reach server: {e}")
         print("[CameraNode] Make sure:")
@@ -200,10 +225,10 @@ def main():
         sys.exit(1)
 
     # Start background sender & heartbeat
-    sender = FrameSender(server_url, cam_id, fps=args.fps)
+    sender = FrameSender(server_url, cam_id, fps=args.fps, token=args.token)
     sender.start()
 
-    heartbeat = HeartbeatThread(args.server, cam_id)
+    heartbeat = HeartbeatThread(args.server, cam_id, token=args.token)
     heartbeat.start()
 
     print(f"[CameraNode] Streaming live feed to {server_url} ...")

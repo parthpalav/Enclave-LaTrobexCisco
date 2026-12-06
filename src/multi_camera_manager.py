@@ -259,6 +259,7 @@ class CameraWorker(threading.Thread):
         self.latest_rendered_frame: Optional[np.ndarray] = None
         self.latest_contract: Dict[str, Any] = {}
         self.last_heartbeat: float = time.time()
+        self.stream_seq = 0  # bumps on every new frame, so streams never resend an old one
         self.last_frame_time: float = time.time()   # updated every frame received
         self.last_processed_time: float = 0.0
         self.frames_received: int = 0
@@ -277,6 +278,7 @@ class CameraWorker(threading.Thread):
             self.frames_received += 1
             self.frame_arrival_times.append(now)
             self.latest_raw_frame = frame
+            self.stream_seq += 1
             while not self.frame_queue.empty():
                 try:
                     self.frame_queue.get_nowait()
@@ -291,9 +293,15 @@ class CameraWorker(threading.Thread):
 
         is_push_stream = self.is_push_stream
         cap = None
+        source_input = None
+        # Only a file loops at its end. A device or network stream that stops delivering is reopened.
+        is_file = False
         if not is_push_stream:
             source_input = int(self.source) if str(self.source).isdigit() else self.source
+            is_file = isinstance(source_input, str) and "://" not in source_input
             cap = cv2.VideoCapture(source_input)
+        failed_reads = 0
+        reopen_delay = 1.0
 
         while self.running:
             try:
@@ -313,9 +321,21 @@ class CameraWorker(threading.Thread):
                         continue
                     ret, frame = cap.read()
                     if not ret:
+                        if is_file:
+                            cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                            continue
+                        failed_reads += 1
                         time.sleep(0.05)
-                        cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                        if failed_reads >= 20:  # about a second of failed reads on an open stream
+                            print(f"[MultiCam] '{self.camera_id}' stopped delivering frames; reopening in {reopen_delay:.0f}s")
+                            cap.release()
+                            time.sleep(reopen_delay)
+                            cap = cv2.VideoCapture(source_input)
+                            failed_reads = 0
+                            reopen_delay = min(reopen_delay * 2, 30.0)
                         continue
+                    failed_reads = 0
+                    reopen_delay = 1.0
                     self.last_frame_time = time.time()   # mark activity for non-push streams
 
                     if str(self.source).isdigit():
@@ -334,6 +354,7 @@ class CameraWorker(threading.Thread):
                     self.latest_raw_frame = frame
                     self.latest_rendered_frame = rendered_frame
                     self.latest_contract = contract_output
+                    self.stream_seq += 1
 
             except Exception as e:
                 print(f"[MultiCam] Exception in worker '{self.name}': {e}")
@@ -350,6 +371,12 @@ class CameraWorker(threading.Thread):
         # worker's own result (repeated reads used to rescale vectors again and again).
         with self.lock:
             return self.latest_rendered_frame, copy.deepcopy(self.latest_contract)
+
+    def get_stream_frame_with_seq(self) -> Tuple[int, Optional[np.ndarray]]:
+        """The frame to stream and a counter that changes only when a new frame arrives."""
+        with self.lock:
+            seq = self.stream_seq
+        return seq, self.get_stream_frame()
 
     def get_stream_frame(self) -> Optional[np.ndarray]:
         with self.lock:
@@ -407,19 +434,27 @@ class MultiCameraManager:
     PULL_STALE_TIMEOUT_SEC = 60.0   # a pull source that never recovers is dropped too
 
     def _cleanup_stale_workers(self):
-        """Runs every 5s. Removes push-stream workers that haven't sent a frame recently."""
+        """Runs every 5s. Removes workers that haven't delivered a frame recently."""
         while True:
             time.sleep(5)
-            now = time.time()
-            to_remove = []
-            with self.lock:
-                for cam_id, worker in self.workers.items():
-                    limit = self.STALE_TIMEOUT_SEC if worker.is_push_stream else self.PULL_STALE_TIMEOUT_SEC
-                    if now - worker.last_frame_time > limit:
-                        to_remove.append(cam_id)
-            for cam_id in to_remove:
-                print(f"[MultiCam] Device '{cam_id}' went silent. Removing.")
-                self.remove_camera(cam_id)
+            for worker in self.remove_silent_workers():
+                print(f"[MultiCam] Device '{worker.camera_id}' went silent. Removed.")
+
+    def remove_silent_workers(self, now: Optional[float] = None) -> List["CameraWorker"]:
+        """Check and remove under one lock, so a camera whose frames just resumed is never dropped."""
+        removed = []
+        with self.lock:
+            now = time.time() if now is None else now
+            for cam_id, worker in list(self.workers.items()):
+                limit = self.STALE_TIMEOUT_SEC if worker.is_push_stream else self.PULL_STALE_TIMEOUT_SEC
+                with worker.lock:
+                    silent = now - worker.last_frame_time > limit
+                if silent:
+                    del self.workers[cam_id]
+                    removed.append(worker)
+        for worker in removed:
+            worker.stop()
+        return removed
 
     def _add_camera_nolock(self, camera_id: str, name: str, source: Any) -> bool:
         """Internal: add camera WITHOUT acquiring lock (caller must hold it)."""

@@ -6,6 +6,7 @@ import numpy as np
 import re
 from flask import Flask, render_template, Response, jsonify, request
 from multi_camera_manager import MultiCameraManager
+from camera_tokens import CameraTokens
 
 app = Flask(__name__, template_folder="templates")
 app.config["MAX_CONTENT_LENGTH"] = 2 * 1024 * 1024  # one JPEG frame; Flask answers 413 above this
@@ -43,20 +44,37 @@ BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 config_path = os.path.join(BASE_DIR, "config.yaml")
 camera_manager = MultiCameraManager(config_path)
 
-def generate_camera_stream(camera_id: str):
-    """
-    MJPEG live stream generator for specified camera_id.
-    """
-    while True:
-        if camera_id in camera_manager.workers:
-            worker = camera_manager.workers[camera_id]
-            frame = worker.get_stream_frame()
-            if frame is not None:
-                ret, buffer = cv2.imencode('.jpg', frame, [int(cv2.IMWRITE_JPEG_QUALITY), 70])
-                if ret:
-                    frame_bytes = buffer.tobytes()
-                    yield (b'--frame\r\n'
-                           b'Content-Type: image/jpeg\r\n\r\n' + frame_bytes + b'\r\n')
+# With REQUIRE_CAMERA_TOKENS=1 (set in Docker Compose) every upload and heartbeat needs the
+# camera's own token. Without it, local development stays open, but an enrolled id still
+# only accepts its own token, so nobody can push frames as an enrolled camera.
+REQUIRE_CAMERA_TOKENS = os.environ.get("REQUIRE_CAMERA_TOKENS") == "1"
+camera_tokens = CameraTokens(
+    os.environ.get("CAMERA_TOKEN_FILE", os.path.join(BASE_DIR, "data", "camera_tokens.json")),
+    seed=os.environ.get("CAMERA_TOKENS", ""),
+)
+
+
+def camera_token_error(camera_id: str):
+    """None when this request may act as camera_id, else an error response."""
+    token = request.headers.get("X-Camera-Token")
+    if camera_tokens.check(camera_id, token):
+        return None
+    if camera_tokens.is_enrolled(camera_id) or REQUIRE_CAMERA_TOKENS:
+        return jsonify({"error": "this camera needs its enrollment token", "camera_id": camera_id}), 401
+    return None
+
+
+def generate_camera_stream(worker):
+    """MJPEG for one worker. Sends each new frame once and ends when the camera is removed or replaced."""
+    last_seq = None
+    while camera_manager.workers.get(worker.camera_id) is worker:
+        seq, frame = worker.get_stream_frame_with_seq()
+        if frame is not None and seq != last_seq:
+            last_seq = seq
+            ret, buffer = cv2.imencode('.jpg', frame, [int(cv2.IMWRITE_JPEG_QUALITY), 70])
+            if ret:
+                yield (b'--frame\r\n'
+                       b'Content-Type: image/jpeg\r\n\r\n' + buffer.tobytes() + b'\r\n')
         time.sleep(0.04)
 
 @app.route('/')
@@ -69,7 +87,19 @@ def connect_camera():
 
 @app.route('/video_feed/<camera_id>')
 def video_feed(camera_id):
-    return Response(generate_camera_stream(camera_id), mimetype='multipart/x-mixed-replace; boundary=frame')
+    worker = camera_manager.workers.get(camera_id)
+    if worker is None:
+        return jsonify({"error": "camera not found"}), 404
+    return Response(generate_camera_stream(worker), mimetype='multipart/x-mixed-replace; boundary=frame')
+
+
+@app.route('/api/enroll', methods=['POST'])
+def enroll_camera():
+    """Issue an upload token for one camera id. Keep this route behind the operator login."""
+    cam_id = str((request.get_json(silent=True) or {}).get("camera_id", ""))
+    if not CAMERA_ID_RE.fullmatch(cam_id):
+        return jsonify({"error": "camera_id must contain only letters, numbers, _ or -"}), 400
+    return jsonify({"camera_id": cam_id, "token": camera_tokens.enroll(cam_id)}), 201
 
 @app.route('/api/stream_upload', methods=['POST'])
 def stream_upload():
@@ -86,6 +116,9 @@ def stream_upload():
         return jsonify({"error": "camera_id must contain only letters, numbers, _ or -"}), 400
     if device_name and not NAME_RE.fullmatch(device_name):
         return jsonify({"error": "device_name contains unsupported characters"}), 400
+    denied = camera_token_error(camera_id)
+    if denied:
+        return denied
     file = request.files['frame']
     img_bytes = file.read()
     dims = jpeg_dimensions(img_bytes)
@@ -127,11 +160,19 @@ def get_alarm_event():
 @app.route('/api/heartbeat', methods=['POST'])
 def heartbeat():
     """Lightweight endpoint: camera nodes ping this every 5s to confirm they are alive."""
-    data = request.get_json() or {}
-    cam_id = data.get("camera_id", "unknown")
-    if cam_id in camera_manager.workers:
-        camera_manager.workers[cam_id].last_heartbeat = time.time()
-    return jsonify({"ok": True}), 200
+    data = request.get_json(silent=True) or {}
+    cam_id = str(data.get("camera_id", ""))
+    if not CAMERA_ID_RE.fullmatch(cam_id):
+        return jsonify({"ok": False, "error": "invalid camera_id"}), 400
+    denied = camera_token_error(cam_id)
+    if denied:
+        return denied
+    worker = camera_manager.workers.get(cam_id)
+    if worker is None:
+        # Tell the node plainly that the dashboard has no live slot for it (e.g. it was removed as silent).
+        return jsonify({"ok": False, "registered": False}), 404
+    worker.last_heartbeat = time.time()
+    return jsonify({"ok": True, "registered": True, "last_frame_age": round(time.time() - worker.last_frame_time, 1)}), 200
 
 @app.route('/phone')
 def phone_capture():
