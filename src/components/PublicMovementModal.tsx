@@ -10,9 +10,10 @@ export const PublicMovementModal: React.FC<PublicMovementModalProps> = ({ isOpen
   const [viewMode, setViewMode] = useState<'control_room' | 'local_webcam'>('control_room');
   const [isCameraActive, setIsCameraActive] = useState<boolean>(false);
   const [cameraError, setCameraError] = useState<string | null>(null);
-  const [personCount] = useState<number>(0);
   const [serverHeadcount, setServerHeadcount] = useState<number | null>(null);
   const [serverRisk, setServerRisk] = useState<number | null>(null);
+  // Why the control-room numbers can not be trusted right now; null when the last poll worked.
+  const [analyticsProblem, setAnalyticsProblem] = useState<string | null>('Connecting to the control room…');
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -45,16 +46,25 @@ export const PublicMovementModal: React.FC<PublicMovementModalProps> = ({ isOpen
   useEffect(() => {
     if (!isOpen) return;
 
+    // A failed poll clears the numbers instead of leaving the last ones up as if current.
+    const fail = (problem: string) => {
+      setServerHeadcount(null);
+      setServerRisk(null);
+      setAnalyticsProblem(problem);
+    };
     const fetchAnalytics = async () => {
       try {
-        const res = await fetch(`${flaskServerUrl}/api/analytics`);
-        if (res.ok) {
-          const data = await res.json();
-          setServerHeadcount(data.global_headcount ?? 0);
-          setServerRisk(data.global_max_risk ?? 0);
-        }
+        const res = await fetch(`${flaskServerUrl}/api/analytics`, { signal: AbortSignal.timeout(3000) });
+        if (!res.ok) return fail(`Control room answered HTTP ${res.status}`);
+        const data = await res.json();
+        const cameras = (Array.isArray(data.cameras) ? data.cameras : []) as { included?: boolean }[];
+        if (!cameras.length) return fail('No cameras are connected to the control room');
+        if (!cameras.some((c) => c.included)) return fail('All control-room cameras are stale');
+        setServerHeadcount(typeof data.global_headcount === 'number' ? data.global_headcount : null);
+        setServerRisk(typeof data.global_max_risk === 'number' ? data.global_max_risk : null);
+        setAnalyticsProblem(null);
       } catch {
-        // Flask server offline or unreached
+        fail('Control room unreachable');
       }
     };
 
@@ -114,6 +124,12 @@ export const PublicMovementModal: React.FC<PublicMovementModalProps> = ({ isOpen
             if (res.status === 401) cameraTokenRef.current = null;
             if (!res.ok) {
               const body = await res.json().catch(() => ({}));
+              // A removed camera stays removed; starting the webcam again is the deliberate re-enroll.
+              if (body.error === 'revoked') {
+                if (uploadIntervalRef.current) clearInterval(uploadIntervalRef.current);
+                uploadIntervalRef.current = null;
+                throw new Error('An operator removed this webcam. Start it again to enroll it anew.');
+              }
               throw new Error(`Frame not accepted: ${body.error || `HTTP ${res.status}`}`);
             }
             setCameraError(null);
@@ -132,6 +148,8 @@ export const PublicMovementModal: React.FC<PublicMovementModalProps> = ({ isOpen
   // Safely request webcam stream across secure and legacy contexts
   const startWebcam = async () => {
     setCameraError(null);
+    // Starting the webcam is the deliberate act that may enroll it again after a removal.
+    cameraTokenRef.current = null;
 
     if (typeof window === 'undefined' || !navigator) {
       setCameraError('Webcam access unavailable in this environment.');
@@ -226,7 +244,8 @@ export const PublicMovementModal: React.FC<PublicMovementModalProps> = ({ isOpen
 
   if (!isOpen) return null;
 
-  const activeHeadcount = serverHeadcount !== null ? serverHeadcount : (isCameraActive ? personCount : 0);
+  // No number is better than a false zero when the control room can not vouch for one.
+  const activeHeadcount = serverHeadcount !== null ? String(serverHeadcount) : '—';
 
   return (
     <div
@@ -301,6 +320,12 @@ export const PublicMovementModal: React.FC<PublicMovementModalProps> = ({ isOpen
           </div>
         </div>
 
+        {analyticsProblem && (
+          <p role="status" className="my-2 rounded-xl border border-amber-500/40 bg-amber-950/60 px-3 py-2 text-xs font-bold text-amber-200">
+            {analyticsProblem}. Headcount and risk are hidden until live data returns.
+          </p>
+        )}
+
         {/* Telemetry Metrics Bar */}
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 my-3 shrink-0">
           <div className="bg-slate-950/80 border border-slate-800 p-3 rounded-2xl flex items-center space-x-3">
@@ -320,7 +345,7 @@ export const PublicMovementModal: React.FC<PublicMovementModalProps> = ({ isOpen
             <div>
               <p className="text-[10px] uppercase font-mono tracking-wider text-slate-400">Stampede Risk</p>
               <p className="text-lg font-black text-emerald-400 font-mono">
-                {serverRisk !== null ? serverRisk.toFixed(2) : '0.00 (NOMINAL)'}
+                {serverRisk !== null ? serverRisk.toFixed(2) : '—'}
               </p>
             </div>
           </div>
