@@ -56,6 +56,8 @@ export interface IncidentMessage {
   detail: string;
   speech: string;
   venueName: string;
+  /** Version of the venue file this wording and route came from. */
+  venueRevision?: string;
   assemblyPoint: AssemblyPoint | null;
   helpContact: HelpContact | null;
 }
@@ -72,6 +74,8 @@ export interface Incident {
   raisedAt: string;
   clearedBy: string | null;
   clearedAt: string | null;
+  /** Earthquakes start in 'shelter' (stay put); routes show only once an operator moves it to 'evacuate'. */
+  phase: 'shelter' | 'evacuate';
   message: IncidentMessage;
 }
 
@@ -90,6 +94,8 @@ export interface ReceiptSummary {
   received: number;
   rendered: number;
   byType: Record<string, { received: number; rendered: number }>;
+  /** Enrolled screens: how many were expected and which have not shown this revision. */
+  managed?: { expected: number; rendered: number; missing: string[] };
 }
 
 export interface CommandResult {
@@ -142,10 +148,21 @@ export function useSocket({ clientType, audience = 'live', token = null, onUnaut
   useEffect(() => {
     if (clientType === 'operator' && !token) return;
 
+    // A new audience or session starts empty: nothing from the previous one may carry over.
+    setIncidents({ live: null, drill: null });
+    renderedRef.current.clear();
+    // Enrolled billboards are opened with ?device=<id>&key=<key> from MANAGED_DISPLAYS.
+    const params = new URLSearchParams(window.location.search);
+    const managed = clientType === 'billboard' && params.get('device') && params.get('key');
     const socket = io(socketUrl, {
       transports: ['websocket', 'polling'],
       reconnectionDelay: 1000,
-      auth: clientType === 'operator' ? { token } : { clientType, audience, deviceId: getDeviceId() },
+      auth:
+        clientType === 'operator'
+          ? { token }
+          : managed
+            ? { clientType, audience, deviceId: params.get('device'), deviceKey: params.get('key') }
+            : { clientType, audience, deviceId: getDeviceId() },
     });
     socketRef.current = socket;
 
@@ -239,6 +256,12 @@ export function useSocket({ clientType, audience = 'live', token = null, onUnaut
     [command],
   );
 
+  const setIncidentPhase = useCallback(
+    (incidentId: string, phase: Incident['phase'], requestId: string = randomId(), issuedAt: number = Date.now()) =>
+      command('incident:phase', { incidentId, phase, requestId, issuedAt }),
+    [command],
+  );
+
   const reportRendered = useCallback((incident: Incident) => {
     renderedRef.current.add(`${incident.id}:${incident.revision}`);
     socketRef.current?.emit('incident:receipt', { incidentId: incident.id, revision: incident.revision, stage: 'rendered' });
@@ -251,6 +274,8 @@ export function useSocket({ clientType, audience = 'live', token = null, onUnaut
     isConnected,
     venue,
     incidents,
+    /** This screen's latest incident, active or cleared, so the clear can be confirmed as shown too. */
+    ownIncident,
     activeIncident,
     devices,
     receipts,
@@ -258,6 +283,7 @@ export function useSocket({ clientType, audience = 'live', token = null, onUnaut
     crowd: isConnected ? crowd : null,
     raiseIncident,
     clearIncident,
+    setIncidentPhase,
     reportRendered,
   };
 }

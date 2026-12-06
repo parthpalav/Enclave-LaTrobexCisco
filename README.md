@@ -300,7 +300,11 @@ sequenceDiagram
     E-->>D: postMessage EEW_FLAG_E (accepted only from this iframe)
     D->>S: incident:raise {hazard EARTHQUAKE, mode drill, source seismos-drill}
     S-->>C: incident
-    C->>C: Drop, cover, hold on; routes appear after "shaking has stopped"
+    C->>C: Drop, cover, hold on (phase shelter, no routes yet)
+    Op->>D: Shaking stopped: send routes
+    D->>S: incident:phase {incidentId, phase evacuate}
+    S-->>C: incident (new revision, phase evacuate)
+    C->>C: Route to the assembly point
 ```
 
 The simulator can never start a live alert; the relay refuses it with `simulator_must_be_drill`.
@@ -684,6 +688,7 @@ Central server environment variables:
 | `OPERATOR_ACCOUNTS` | Named logins instead, `name:password,name:password`; the audit log records who acted |
 | `LIVE_ALERTS=enabled` | Allow live alerts. Off by default (drills only). The relay refuses to start unless the venue file is ready and `OPERATOR_ACCOUNTS` and `CROWDSHIELD_SECRET` are set. |
 | `CROWDSHIELD_SECRET` | Signs operator sessions; set it so sessions survive restarts |
+| `MANAGED_DISPLAYS` | Enrolled billboards, `id:key,id:key`. Open each as `/billboard?device=<id>&key=<key>`. The dashboard then shows how many of them drew each alert and which are missing. |
 | `TELEMETRY_KEY` | Lets a camera service push counts to `POST /relay/telemetry` |
 | `CROWDVISION_URL`, `CROWD_CAMERA_ID` | Poll one CrowdVision camera for the crowd count (URL includes `/api/v1`) |
 | `SIMULATE_CROWD=1` | Random demo numbers, always labelled simulated |
@@ -704,6 +709,7 @@ Operators connect with a signed token (`auth: { token }`); screens connect with 
 | --- | --- | --- |
 | operator → server | `incident:raise` (ack) | `{ hazard, mode: "live" \| "drill", source, requestId, issuedAt, replaces? }` |
 | operator → server | `incident:clear` (ack) | `{ incidentId, requestId, issuedAt }` |
+| operator → server | `incident:phase` (ack) | `{ incidentId, phase: "evacuate", requestId, issuedAt }`: an earthquake starts in `shelter`; this sends routes to every screen |
 | screen → server | `incident:receipt` | `{ incidentId, revision, stage: "received" \| "rendered" }` |
 | server → client | `session` | `{ venue }` (includes `liveEnabled`) |
 | server → client | `incident-snapshot` | active incidents for that audience, sent on every connect |
