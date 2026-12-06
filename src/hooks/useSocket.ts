@@ -6,10 +6,14 @@ export type CrowdStatus = 'SAFE' | 'WARNING' | 'DANGER' | 'UNKNOWN';
 
 export interface CrowdState {
   count: number | null;
-  capacity: number;
+  /** Capacity of the area the camera covers; null when none is configured. */
+  capacity: number | null;
+  scope: 'venue' | 'zone';
+  scopeName: string;
   status: CrowdStatus;
-  freshness: 'live' | 'stale' | 'unavailable';
-  source: { kind: 'camera' | 'simulated'; cameraId: string | null } | null;
+  /** Only 'live' is current data from a real camera. */
+  freshness: 'live' | 'stale' | 'unavailable' | 'recording' | 'simulated';
+  source: { kind: 'camera' | 'recording' | 'simulated'; cameraId: string | null } | null;
   capturedAt: string | null;
   ageSeconds: number | null;
   staleAfterSeconds: number;
@@ -113,6 +117,8 @@ export interface UseSocketOptions {
 type IncidentsByMode = Record<IncidentMode, Incident | null>;
 
 const COMMAND_TIMEOUT_MS = 5000;
+// The relay re-sends crowd state every 2 s; silence longer than this means the reading can no longer be trusted.
+const CROWD_SILENCE_MS = 6000;
 const socketUrl = (import.meta.env.VITE_SOCKET_URL as string | undefined) || relayBase || undefined;
 
 export function useSocket({ clientType, audience = 'live', token = null, onUnauthorized }: UseSocketOptions) {
@@ -122,6 +128,7 @@ export function useSocket({ clientType, audience = 'live', token = null, onUnaut
   const [devices, setDevices] = useState<DeviceInfo[]>([]);
   const [receipts, setReceipts] = useState<Record<string, ReceiptSummary>>({});
   const [crowd, setCrowd] = useState<CrowdState | null>(null);
+  const crowdHeardAt = useRef(0);
 
   const socketRef = useRef<Socket | null>(null);
   const renderedRef = useRef(new Set<string>());
@@ -187,9 +194,20 @@ export function useSocket({ clientType, audience = 'live', token = null, onUnaut
       setReceipts((prev) => ({ ...prev, [summary.incidentId]: summary })),
     );
 
-    socket.on('crowd-state', (state: CrowdState) => setCrowd(state));
+    socket.on('crowd-state', (state: CrowdState) => {
+      crowdHeardAt.current = Date.now();
+      setCrowd(state);
+    });
+    // A socket can stay open while the relay stops talking; drop the reading rather than keep showing it.
+    const silenceTimer = window.setInterval(() => {
+      if (crowdHeardAt.current && Date.now() - crowdHeardAt.current > CROWD_SILENCE_MS) {
+        crowdHeardAt.current = 0;
+        setCrowd(null);
+      }
+    }, 1000);
 
     return () => {
+      window.clearInterval(silenceTimer);
       socket.disconnect();
       socketRef.current = null;
     };

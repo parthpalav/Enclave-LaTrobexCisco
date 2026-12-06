@@ -136,3 +136,42 @@ async def test_frozen_feed_is_stored_once_and_alerts_once():
     await task
     assert storage.saved == 1
     assert storage.alerts == 1
+
+
+class LabelledPipeline:
+    def __init__(self, state):
+        self.state = state
+
+    def current_analytics(self):
+        return {"camera_id": "cam-1", "people_count": 4, "state": self.state, "source_kind": "device",
+                "stale": self.state != "streaming"}
+
+
+class CacheOnlyStorage:
+    async def get_cached_latest(self, camera_id):
+        return {"camera_id": camera_id, "people_count": 7, "timestamp": 1.0}
+
+
+@pytest.mark.asyncio
+async def test_current_analytics_says_when_data_is_not_current():
+    from fastapi import HTTPException
+
+    from app.api.analytics import current_analytics
+
+    def manager_with(pipeline):
+        return type("M", (), {"get_optional": lambda self, cid: pipeline})()
+
+    live = await current_analytics("cam-1", False, manager_with(LabelledPipeline("streaming")), CacheOnlyStorage())
+    assert live["stale"] is False and live["source_kind"] == "device"
+
+    lost = await current_analytics("cam-1", False, manager_with(LabelledPipeline("capture_lost")), CacheOnlyStorage())
+    assert lost["stale"] is True
+    with pytest.raises(HTTPException) as refused:
+        await current_analytics("cam-1", True, manager_with(LabelledPipeline("capture_lost")), CacheOnlyStorage())
+    assert refused.value.status_code == 409
+
+    # A removed camera's cached reading is labelled as not running, and refused when fresh data is asked for.
+    cached = await current_analytics("cam-1", False, manager_with(None), CacheOnlyStorage())
+    assert cached["state"] == "not_running" and cached["stale"] is True
+    with pytest.raises(HTTPException):
+        await current_analytics("cam-1", True, manager_with(None), CacheOnlyStorage())

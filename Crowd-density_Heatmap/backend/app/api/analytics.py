@@ -14,19 +14,31 @@ router = APIRouter(prefix="/analytics", tags=["analytics"])
 @router.get("/current")
 async def current_analytics(
     camera_id: str = Query(..., description="Camera identifier"),
+    fresh: bool = Query(
+        False, description="Only answer with data from a camera that is streaming now"
+    ),
     manager: CameraManager = Depends(get_camera_manager),
     storage: StorageService = Depends(get_storage_service),
 ) -> dict:
-    """Return the most recent analytics for a camera (live, in-memory first)."""
+    """Return the most recent analytics for a camera, labelled with its state.
+
+    Every answer says whether it is current (``stale``). With ``fresh=true`` an
+    answer that is not current is refused instead of returned.
+    """
     pipeline = manager.get_optional(camera_id)
     if pipeline is not None:
-        latest = pipeline.latest_analytics()
+        latest = pipeline.current_analytics()
         if latest:
-            return {**latest, "fps": pipeline.snapshot_status()["fps"]}
+            if fresh and latest["stale"]:
+                raise HTTPException(status.HTTP_409_CONFLICT, f"Camera is {latest['state']}")
+            return latest
+    elif fresh:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Camera is not running")
 
     cached = await storage.get_cached_latest(camera_id)
-    if cached:
-        return cached
+    if cached and pipeline is None:
+        # Kept by Redis from an earlier run: useful history, never current.
+        return {**cached, "state": "not_running", "stale": True}
     raise HTTPException(status.HTTP_404_NOT_FOUND, "No analytics available yet")
 
 

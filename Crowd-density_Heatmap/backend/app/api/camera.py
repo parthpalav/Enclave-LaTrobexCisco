@@ -97,6 +97,7 @@ async def remove_camera(
         manager.remove(payload.camera_id)
     except CameraNotFound as exc:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Camera not found") from exc
+    await storage.drop_cached_latest(payload.camera_id)
     persisted = await storage.set_camera_enabled(payload.camera_id, False)
     return {"status": "removed", "camera_id": payload.camera_id, "persisted": persisted}
 

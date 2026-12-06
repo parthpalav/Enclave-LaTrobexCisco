@@ -54,7 +54,8 @@ function createRelay({ venue, auth, store, crowd = null, logger = defaultLogger,
     next();
   };
 
-  let io = null; // created below; routes run only after it exists
+  let io = null; // io and sockets are created below; routes run only after they exist
+  let sockets = null;
   const relay = express.Router();
 
   relay.post('/auth/login', (req, res) => {
@@ -102,9 +103,9 @@ function createRelay({ venue, auth, store, crowd = null, logger = defaultLogger,
       const accepted = crowd.update({
         count,
         capturedAt: typeof capturedAt === 'string' ? Date.parse(capturedAt) : capturedAt,
-        source: { kind: 'camera', cameraId: typeof cameraId === 'string' ? cameraId.slice(0, 64) : null },
+        source: { kind: 'camera', cameraId },
       });
-      if (accepted) io.emit('crowd-state', crowd.current());
+      if (accepted) sockets.emitCrowd();
       res.status(accepted ? 202 : 409).json({ accepted });
     } catch (err) {
       res.status(400).json({ error: err.message });
@@ -138,11 +139,11 @@ function createRelay({ venue, auth, store, crowd = null, logger = defaultLogger,
     cors: corsOrigins ? { origin: corsOrigins.includes('*') ? true : corsOrigins } : undefined,
     transports: ['websocket', 'polling'],
   });
-  initSocketHandler(io, { auth, store, venue, logger, crowd, liveEnabled });
+  sockets = initSocketHandler(io, { auth, store, venue, logger, crowd, liveEnabled });
 
   // Re-send crowd state on a timer so screens notice when a feed goes stale.
   if (crowd) {
-    const timer = setInterval(() => io.emit('crowd-state', crowd.current()), 2000);
+    const timer = setInterval(() => sockets.emitCrowd(), 2000);
     server.on('close', () => clearInterval(timer));
   }
 

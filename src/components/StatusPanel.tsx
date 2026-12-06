@@ -60,8 +60,10 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({
   const crowdStatus: CrowdStatus = crowd?.status ?? 'UNKNOWN';
   const statusStyle = getCrowdStatusBadge(crowdStatus);
   const crowdCount = crowd && crowd.freshness !== 'unavailable' ? crowd.count : null;
+  // Occupancy is against the area the camera covers, which is usually one zone, not the whole venue.
+  const areaCapacity = crowd?.capacity ?? null;
   const occupancyPercentage =
-    crowdCount !== null && venueCapacity > 0 ? Math.min(100, Math.round((crowdCount / venueCapacity) * 100)) : null;
+    crowdCount !== null && areaCapacity ? Math.min(100, Math.round((crowdCount / areaCapacity) * 100)) : null;
 
   return (
     <footer className="bg-slate-900/90 border-t border-slate-800 px-6 py-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4 shrink-0 shadow-lg">
@@ -130,6 +132,11 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({
             <p className="text-lg font-extrabold text-slate-100 mt-0.5">
               {venueCapacity}
             </p>
+            {crowd && crowd.scope === 'zone' && (
+              <p className="text-[10px] text-slate-500">
+                Camera area {crowd.scopeName}: {areaCapacity ?? 'no capacity set'}
+              </p>
+            )}
           </div>
         </div>
       </div>

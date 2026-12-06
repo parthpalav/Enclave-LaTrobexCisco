@@ -1,6 +1,6 @@
 /**
  * Feeds that write into the crowd state. Each one labels its readings, so the
- * dashboard can always tell camera data from simulated data.
+ * dashboard can always tell a live camera from a recording or a simulation.
  */
 
 /** Polls CrowdVision for one configured camera. baseUrl includes the API prefix, e.g. http://localhost:8000/api/v1. */
@@ -14,10 +14,12 @@ function startCameraPoll({ baseUrl, cameraId, crowd, logger, intervalMs = 2000, 
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const body = await res.json();
       if (!Number.isInteger(body.people_count) || typeof body.timestamp !== 'number') throw new Error('unexpected payload');
+      // A camera that is not streaming has nothing current to say, even if it still holds an old frame.
+      if (body.state && body.state !== 'streaming') throw new Error(`camera ${body.state}`);
       crowd.update({
         count: body.people_count,
-        capturedAt: body.timestamp * 1000,
-        source: { kind: 'camera', cameraId },
+        capturedAt: (typeof body.captured_at === 'number' ? body.captured_at : body.timestamp) * 1000,
+        source: { kind: body.source_kind === 'file' ? 'recording' : 'camera', cameraId },
       });
       if (lastError) logger.success('Camera feed back', cameraId);
       lastError = null;
@@ -33,13 +35,13 @@ function startCameraPoll({ baseUrl, cameraId, crowd, logger, intervalMs = 2000, 
   return () => clearInterval(timer);
 }
 
-/** Random demo numbers, always labelled as simulated. */
+/** Random demo numbers, always labelled as simulated and never shown as live. */
 function startSimulation({ crowd, venue, intervalMs = 3000 }) {
   const tick = () =>
     crowd.update({
       count: Math.floor(Math.random() * venue.capacity),
       capturedAt: Date.now(),
-      source: { kind: 'simulated', cameraId: null },
+      source: { kind: 'simulated', cameraId: crowd.cameraId },
     });
   tick();
   const timer = setInterval(tick, intervalMs);
