@@ -38,7 +38,7 @@ class Camera(Base):
     latitude: Mapped[float | None] = mapped_column(Float, nullable=True)
     longitude: Mapped[float | None] = mapped_column(Float, nullable=True)
     enabled: Mapped[bool] = mapped_column(Boolean, default=True)
-    # {"moderate": int|None, "crowded": int|None, "overcrowded": int|None}; None uses server defaults.
+    # {"moderate": int|None, "crowded": int|None, "overcrowded": int|None}; None = server default.
     crowd_thresholds: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
 

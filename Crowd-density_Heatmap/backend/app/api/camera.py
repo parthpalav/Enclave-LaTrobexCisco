@@ -87,7 +87,8 @@ async def add_camera(
                 manager.discard(pipeline)
                 raise HTTPException(
                     status.HTTP_503_SERVICE_UNAVAILABLE,
-                    f"The new source did not deliver a processed frame within {timeout:.0f}s ({state}). "
+                    f"The new source did not deliver a processed frame within {timeout:.0f}s "
+                    f"({state}). "
                     "The current feed was kept.",
                 )
         manager.commit(payload.camera_id, pipeline)
@@ -108,7 +109,9 @@ async def add_camera(
         }
     )
     if not persisted:
-        logger.warning("Camera '%s' runs now but its configuration was not saved", payload.camera_id)
+        logger.warning(
+            "Camera '%s' runs now but its configuration was not saved", payload.camera_id
+        )
     if snapshot is None:
         snapshot = {
             "camera_id": payload.camera_id,
@@ -142,7 +145,9 @@ async def remove_camera(
     await storage.drop_cached_latest(payload.camera_id)
     result = {"status": "removed", "camera_id": payload.camera_id, "persisted": persisted}
     if not persisted:
-        result["warning"] = "Stopped now, but the database did not record it; the camera returns after a restart."
+        result["warning"] = (
+            "Stopped now, but the database did not record it; the camera returns after a restart."
+        )
     return result
 
 
@@ -152,7 +157,7 @@ async def list_cameras(
     manager: CameraManager = Depends(get_camera_manager),
     storage: StorageService = Depends(get_storage_service),
 ) -> list[CameraStatus]:
-    """List running cameras. With include_disabled, saved cameras that are not running are listed too."""
+    """List running cameras, plus saved ones that are not running when include_disabled is set."""
     statuses = [CameraStatus(**s) for s in manager.statuses()]
     if include_disabled:
         running = {s.camera_id for s in statuses}

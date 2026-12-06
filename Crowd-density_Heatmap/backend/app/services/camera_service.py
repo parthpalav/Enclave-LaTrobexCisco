@@ -63,13 +63,16 @@ class CameraManager:
     def stage(
         self, camera_id: str, source: str, crowd_thresholds: dict | None = None
     ) -> CameraPipeline:
-        """Build and start a pipeline without publishing it. The current feed, if any, keeps running."""
+        """Build and start a pipeline without publishing it. The current feed keeps running."""
         with self._lock:
-            if camera_id not in self._pipelines and len(self._pipelines) >= self.settings.max_cameras:
-                raise CameraLimitReached(
-                    f"Maximum of {self.settings.max_cameras} cameras reached"
-                )
-        pipeline = CameraPipeline(camera_id, source, self.settings, crowd_thresholds=crowd_thresholds)
+            if (
+                camera_id not in self._pipelines
+                and len(self._pipelines) >= self.settings.max_cameras
+            ):
+                raise CameraLimitReached(f"Maximum of {self.settings.max_cameras} cameras reached")
+        pipeline = CameraPipeline(
+            camera_id, source, self.settings, crowd_thresholds=crowd_thresholds
+        )
         pipeline.start()
         return pipeline
 

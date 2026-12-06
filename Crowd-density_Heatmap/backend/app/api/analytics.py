@@ -55,7 +55,9 @@ async def analytics_history(
     try:
         rows = await storage.analytics_history(camera_id, minutes=minutes, limit=limit)
     except StorageUnavailable as exc:
-        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "Analytics storage is unavailable") from exc
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE, "Analytics storage is unavailable"
+        ) from exc
     return [AnalyticsOut.model_validate(r) for r in rows]
 
 
@@ -71,5 +73,7 @@ async def list_alerts(
     try:
         rows = await storage.list_alerts(camera_id=camera_id, limit=limit)
     except StorageUnavailable as exc:
-        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "Analytics storage is unavailable") from exc
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE, "Analytics storage is unavailable"
+        ) from exc
     return [AlertOut.model_validate(r) for r in rows]
