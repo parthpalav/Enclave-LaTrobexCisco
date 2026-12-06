@@ -43,7 +43,8 @@ const auth = createAuth({
   telemetryKey: process.env.TELEMETRY_KEY,
 });
 const store = new IncidentStore({ dir: process.env.DATA_DIR || path.join(__dirname, 'data'), venueId: venue.id });
-const crowd = createCrowdState({ venue });
+const cameraId = process.env.CROWD_CAMERA_ID || venue.telemetry.cameraId;
+const crowd = createCrowdState({ venue, cameraId });
 const corsOrigins = process.env.CORS_ORIGINS ? process.env.CORS_ORIGINS.split(',').map((s) => s.trim()) : null;
 
 const { server, io } = createRelay({
@@ -61,12 +62,11 @@ const { server, io } = createRelay({
 server.listen(PORT, HOST, () => {
   logger.success('Relay started', `${venue.name} (${venue.id}) on http://${HOST}:${PORT}`);
   if (process.env.CROWDVISION_URL) {
-    const cameraId = process.env.CROWD_CAMERA_ID || venue.telemetry.cameraId;
     startCameraPoll({ baseUrl: process.env.CROWDVISION_URL, cameraId, crowd, logger });
     logger.info('Crowd feed', `Polling CrowdVision camera ${cameraId}`);
   } else if (process.env.SIMULATE_CROWD === '1') {
     startSimulation({ crowd, venue });
-    logger.warn('Crowd feed', 'SIMULATE_CROWD=1: showing random demo numbers labelled as simulated');
+    logger.warn('Crowd feed', 'SIMULATE_CROWD=1: random demo numbers for operators and drill screens only');
   } else {
     logger.warn('Crowd feed', 'No CROWDVISION_URL set. Crowd level shows as unavailable until a camera reports.');
   }

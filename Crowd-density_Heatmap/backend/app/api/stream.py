@@ -32,7 +32,10 @@ async def latest_heatmap(
     if jpeg is None:
         raise HTTPException(status.HTTP_425_TOO_EARLY, "No frame processed yet")
 
-    latest = pipeline.latest_analytics() or {}
+    latest = pipeline.current_analytics() or {}
+    if latest.get("stale", True):
+        state = pipeline.snapshot_status()["state"]
+        raise HTTPException(status.HTTP_409_CONFLICT, f"Camera is {state}")
     b64 = "data:image/jpeg;base64," + base64.b64encode(jpeg).decode("ascii")
     return HeatmapOut(
         camera_id=camera_id,
@@ -43,18 +46,25 @@ async def latest_heatmap(
     )
 
 
-def _mjpeg_generator(pipeline, kind: str, fps: int):
+def _mjpeg_generator(manager, pipeline, kind: str, fps: int):
+    """Sends each new frame once.
+
+    Ends when the camera is removed or replaced, so a viewer reconnects to the
+    current pipeline instead of watching a stopped one.
+    """
     boundary = b"--frame"
     period = 1.0 / max(1, fps)
-    import time as _time
+    last_ts = None
 
-    while pipeline.running:
-        jpeg = (
-            pipeline.latest_overlay_jpeg()
-            if kind == "overlay"
-            else pipeline.latest_raw_jpeg()
-        )
+    while pipeline.running and manager.get_optional(pipeline.camera_id) is pipeline:
+        latest = pipeline.latest_analytics() or {}
+        ts = latest.get("timestamp")
+        jpeg = None
+        if ts != last_ts:
+            overlay = kind == "overlay"
+            jpeg = pipeline.latest_overlay_jpeg() if overlay else pipeline.latest_raw_jpeg()
         if jpeg is not None:
+            last_ts = ts
             yield (
                 boundary
                 + b"\r\nContent-Type: image/jpeg\r\nContent-Length: "
@@ -63,7 +73,7 @@ def _mjpeg_generator(pipeline, kind: str, fps: int):
                 + jpeg
                 + b"\r\n"
             )
-        _time.sleep(period)
+        time.sleep(period)
 
 
 @router.get("/stream/mjpeg")
@@ -77,7 +87,7 @@ async def stream_mjpeg(
     if pipeline is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Camera not found")
     return StreamingResponse(
-        _mjpeg_generator(pipeline, kind, settings.target_fps),
+        _mjpeg_generator(manager, pipeline, kind, settings.target_fps),
         media_type="multipart/x-mixed-replace; boundary=frame",
     )
 
@@ -119,6 +129,15 @@ async def stream_live(websocket: WebSocket) -> None:
     last_sent = 0.0
     try:
         while True:
+            # Follow the camera id, not one pipeline: after a replacement the viewer moves on,
+            # and after removal it is told so instead of watching a stopped worker.
+            current = manager.get_optional(camera_id)
+            if current is None:
+                await websocket.send_json({"type": "closed", "reason": "camera_removed"})
+                await websocket.close(code=4404)
+                return
+            if current is not pipeline:
+                pipeline, last_ts = current, None
             payload = pipeline.latest_analytics()
             status_info = pipeline.snapshot_status()
             now = time.monotonic()
@@ -141,17 +160,15 @@ async def stream_live(websocket: WebSocket) -> None:
                 if include_image:
                     jpeg = pipeline.latest_overlay_jpeg()
                     if jpeg is not None:
-                        message["image"] = (
-                            "data:image/jpeg;base64,"
-                            + base64.b64encode(jpeg).decode("ascii")
-                        )
+                        message["image"] = "data:image/jpeg;base64," + base64.b64encode(
+                            jpeg
+                        ).decode("ascii")
                 if include_raw:
                     raw = pipeline.latest_raw_jpeg()
                     if raw is not None:
-                        message["raw_image"] = (
-                            "data:image/jpeg;base64,"
-                            + base64.b64encode(raw).decode("ascii")
-                        )
+                        message["raw_image"] = "data:image/jpeg;base64," + base64.b64encode(
+                            raw
+                        ).decode("ascii")
                 await websocket.send_json(message)
             await asyncio.sleep(period)
     except WebSocketDisconnect:

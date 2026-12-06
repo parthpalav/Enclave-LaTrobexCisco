@@ -103,6 +103,7 @@
 
     <canvas id="captureCanvas" style="display:none;"></canvas>
 
+    <script src="static/camera_upload.js"></script>
     <script>
         const video = document.getElementById('webcam');
         const canvas = document.getElementById('captureCanvas');
@@ -113,7 +114,9 @@
         let isStreaming = false;
         let streamInterval = null;
         let mediaStream = null;
-        const cameraId = 'laptop_' + Math.floor(Math.random() * 899 + 100);
+        // Keep one identity per browser, so the token issued for it keeps working.
+        const cameraId = localStorage.getItem('crowdflow_laptop_id') || ('laptop_' + Math.floor(Math.random() * 899 + 100));
+        localStorage.setItem('crowdflow_laptop_id', cameraId);
 
         async function startCamera() {
             try {
@@ -151,8 +154,7 @@
                 if (!ok) return;
 
                 isStreaming = true;
-                statusBadge.innerText = "LIVE — Connected as " + cameraId;
-                statusBadge.classList.add('online');
+                statusBadge.innerText = "CONNECTING — waiting for the control room to accept a frame";
                 toggleBtn.innerText = "Stop Streaming";
 
                 // The first uploaded frame registers this device; no separate call needed.
@@ -177,17 +179,19 @@
                     uploadInFlight = false;
                     return;
                 }
-                const formData = new FormData();
-                formData.append('frame', blob, 'frame.jpg');
-                formData.append('camera_id', cameraId);
-
                 try {
-                    await fetch('api/stream_upload', {
-                        method: 'POST',
-                        body: formData
-                    });
+                    const result = await CameraUpload.uploadFrame(cameraId, blob);
+                    if (!isStreaming) return;
+                    if (result.ok) {
+                        statusBadge.innerText = "LIVE — Connected as " + cameraId;
+                        statusBadge.classList.add('online');
+                    } else {
+                        statusBadge.innerText = "NOT ACCEPTED — " + result.error;
+                        statusBadge.classList.remove('online');
+                    }
                 } catch (err) {
-                    console.error("Upload error:", err);
+                    statusBadge.innerText = "NOT CONNECTED — " + err.message;
+                    statusBadge.classList.remove('online');
                 } finally {
                     uploadInFlight = false;
                 }

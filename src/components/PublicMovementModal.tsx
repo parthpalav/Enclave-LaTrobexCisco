@@ -22,6 +22,7 @@ export const PublicMovementModal: React.FC<PublicMovementModalProps> = ({ isOpen
   // Same origin by default (proxied at /control-room), so HTTPS pages never call plain HTTP.
   const flaskServerUrl = ((import.meta.env.VITE_CONTROL_ROOM_URL as string | undefined) || '/control-room').replace(/\/$/, '');
   const cameraIdRef = useRef<string>(`webcam_${Math.floor(Math.random() * 899 + 100)}`);
+  const cameraTokenRef = useRef<string | null>(null);
 
   // Listen for Escape key press to dismiss modal
   useEffect(() => {
@@ -95,12 +96,29 @@ export const PublicMovementModal: React.FC<PublicMovementModalProps> = ({ isOpen
           formData.append('device_name', `Webcam Node (${cameraIdRef.current})`);
 
           try {
-            await fetch(`${flaskServerUrl}/api/stream_upload`, {
+            // Each webcam gets its own upload token, so it can only send frames as itself.
+            if (!cameraTokenRef.current) {
+              const enrolled = await fetch(`${flaskServerUrl}/api/enroll`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ camera_id: cameraIdRef.current }),
+              });
+              if (!enrolled.ok) throw new Error(`The control room refused to enroll this webcam (HTTP ${enrolled.status}).`);
+              cameraTokenRef.current = (await enrolled.json()).token;
+            }
+            const res = await fetch(`${flaskServerUrl}/api/stream_upload`, {
               method: 'POST',
               body: formData,
+              headers: { 'X-Camera-Token': cameraTokenRef.current || '' },
             });
-          } catch {
-            // Ignore upload errors
+            if (res.status === 401) cameraTokenRef.current = null;
+            if (!res.ok) {
+              const body = await res.json().catch(() => ({}));
+              throw new Error(`Frame not accepted: ${body.error || `HTTP ${res.status}`}`);
+            }
+            setCameraError(null);
+          } catch (err) {
+            setCameraError(err instanceof Error ? err.message : 'Upload failed.');
           } finally {
             inFlight = false;
           }

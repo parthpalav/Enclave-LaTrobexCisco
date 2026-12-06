@@ -195,11 +195,12 @@ class CameraPipeline:
 
             reconnect_delay = 1.0
             self._set_connected(True)
+            captured_at = time.time()
             with self._lock:
-                self._last_capture_at = time.time()
+                self._last_capture_at = captured_at
 
             try:
-                self._process_frame(frame)
+                self._process_frame(frame, captured_at)
                 with self._lock:
                     self._last_processed_at = time.time()
                     self._last_error = None
@@ -225,7 +226,7 @@ class CameraPipeline:
             return False
         return not src.lower().startswith(("rtsp://", "http://", "https://", "rtmp://"))
 
-    def _process_frame(self, frame: np.ndarray) -> None:
+    def _process_frame(self, frame: np.ndarray, captured_at: float | None = None) -> None:
         frame = resize_keep(
             frame, self.settings.frame_width, self.settings.frame_height
         )
@@ -245,6 +246,8 @@ class CameraPipeline:
         payload = {
             "camera_id": self.camera_id,
             "timestamp": result.timestamp,
+            # When the frame was read, as opposed to when inference finished.
+            "captured_at": captured_at if captured_at is not None else result.timestamp,
             "people_count": result.people_count,
             "density_score": result.density_score,
             "average_density": result.average_density,
@@ -309,6 +312,31 @@ class CameraPipeline:
     def latest_analytics(self) -> dict | None:
         with self._lock:
             return dict(self._latest) if self._latest else None
+
+    def set_thresholds(self, crowd_thresholds: dict | None) -> None:
+        """Change crowd-level thresholds in place, without reopening the source."""
+        ct = crowd_thresholds or {}
+        s = self.settings
+        self.crowd_moderate = ct.get("moderate") or s.crowd_moderate_threshold
+        self.crowd_crowded = ct.get("crowded") or s.crowd_crowded_threshold
+        self.crowd_overcrowded = ct.get("overcrowded") or s.crowd_overcrowded_threshold
+        self.analytics.moderate_threshold = self.crowd_moderate
+        self.analytics.crowded_threshold = self.crowd_crowded
+        self.analytics.overcrowded_threshold = self.crowd_overcrowded
+
+    def current_analytics(self) -> dict | None:
+        """Latest analytics, labelled with camera state, source kind and whether it is current."""
+        latest = self.latest_analytics()
+        if not latest:
+            return None
+        status = self.snapshot_status()
+        return {
+            **latest,
+            "fps": status["fps"],
+            "state": status["state"],
+            "source_kind": self.source_kind,
+            "stale": status["state"] != "streaming",
+        }
 
     def latest_overlay_jpeg(self) -> bytes | None:
         with self._lock:

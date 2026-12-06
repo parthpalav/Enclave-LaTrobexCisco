@@ -113,6 +113,13 @@ class CountingStorage:
 
     async def save_analytics(self, payload):
         self.saved += 1
+        return True
+
+    async def open_alert_cameras(self):
+        return set()
+
+    async def close_alert_episode(self, camera_id):
+        return True
 
     def exceeds_alert_threshold(self, payload):
         return True
@@ -136,3 +143,158 @@ async def test_frozen_feed_is_stored_once_and_alerts_once():
     await task
     assert storage.saved == 1
     assert storage.alerts == 1
+
+
+class LabelledPipeline:
+    def __init__(self, state):
+        self.state = state
+
+    def current_analytics(self):
+        return {"camera_id": "cam-1", "people_count": 4, "state": self.state, "source_kind": "device",
+                "stale": self.state != "streaming"}
+
+
+class CacheOnlyStorage:
+    async def get_cached_latest(self, camera_id):
+        return {"camera_id": camera_id, "people_count": 7, "timestamp": 1.0}
+
+
+@pytest.mark.asyncio
+async def test_current_analytics_says_when_data_is_not_current():
+    from fastapi import HTTPException
+
+    from app.api.analytics import current_analytics
+
+    def manager_with(pipeline):
+        return type("M", (), {"get_optional": lambda self, cid: pipeline})()
+
+    live = await current_analytics("cam-1", False, manager_with(LabelledPipeline("streaming")), CacheOnlyStorage())
+    assert live["stale"] is False and live["source_kind"] == "device"
+
+    lost = await current_analytics("cam-1", False, manager_with(LabelledPipeline("capture_lost")), CacheOnlyStorage())
+    assert lost["stale"] is True
+    with pytest.raises(HTTPException) as refused:
+        await current_analytics("cam-1", True, manager_with(LabelledPipeline("capture_lost")), CacheOnlyStorage())
+    assert refused.value.status_code == 409
+
+    # A removed camera's cached reading is labelled as not running, and refused when fresh data is asked for.
+    cached = await current_analytics("cam-1", False, manager_with(None), CacheOnlyStorage())
+    assert cached["state"] == "not_running" and cached["stale"] is True
+    with pytest.raises(HTTPException):
+        await current_analytics("cam-1", True, manager_with(None), CacheOnlyStorage())
+
+
+class StagedPipeline:
+    """Stands in for a pipeline whose source either streams or never delivers a frame."""
+
+    def __init__(self, camera_id, source, settings, crowd_thresholds=None):
+        self.camera_id, self.source, self.stopped = camera_id, source, False
+        self.thresholds = crowd_thresholds
+        self.running = True
+
+    def start(self):
+        pass
+
+    def stop(self):
+        self.stopped, self.running = True, False
+
+    def set_thresholds(self, thresholds):
+        self.thresholds = thresholds
+
+    def snapshot_status(self):
+        state = "source_unavailable" if self.source == "9" else "streaming"
+        return {"camera_id": self.camera_id, "running": self.running, "connected": state == "streaming",
+                "fps": 1.0, "people_count": 0, "state": state, "source_kind": "device"}
+
+
+class NoDbStorage:
+    def __init__(self):
+        self.saved = []
+
+    async def upsert_camera(self, data):
+        self.saved.append(data)
+        return False
+
+
+@pytest.mark.asyncio
+async def test_unreachable_replacement_keeps_the_good_feed(monkeypatch, settings):
+    from fastapi import HTTPException
+
+    from app.api.camera import add_camera
+    from app.database.schemas import CameraCreate
+
+    monkeypatch.setattr(camera_service, "CameraPipeline", StagedPipeline)
+    settings.replace_ready_seconds = 0.3
+    manager = CameraManager(settings)
+    good = manager.add("cam-1", "0")
+
+    with pytest.raises(HTTPException) as refused:
+        await add_camera(CameraCreate(camera_id="cam-1", name="x", source="9"), manager, NoDbStorage())
+    assert refused.value.status_code == 503
+    assert manager.get("cam-1") is good and not good.stopped
+
+    # Same source: thresholds change in place and the source is not reopened.
+    storage = NoDbStorage()
+    out = await add_camera(
+        CameraCreate(camera_id="cam-1", name="x", source="0", crowd_overcrowded_threshold=30), manager, storage
+    )
+    assert manager.get("cam-1") is good and good.thresholds["overcrowded"] == 30
+    assert out.persisted is False and storage.saved[0]["crowd_thresholds"]["overcrowded"] == 30
+
+    # A source that streams takes over and the old one stops.
+    await add_camera(CameraCreate(camera_id="cam-1", name="x", source="1"), manager, NoDbStorage())
+    assert manager.get("cam-1").source == "1" and good.stopped
+
+
+def test_migrations_add_missing_columns_once():
+    from sqlalchemy import create_engine, inspect, text
+
+    from app.database.migrations import MIGRATIONS, migrate
+
+    engine = create_engine("sqlite://")
+    with engine.begin() as conn:
+        conn.execute(text("CREATE TABLE cameras (id INTEGER PRIMARY KEY, camera_id TEXT)"))
+        conn.execute(text("CREATE TABLE alerts (id INTEGER PRIMARY KEY, camera_id TEXT)"))
+        assert migrate(conn) == [v for v, *_ in MIGRATIONS]
+        assert "crowd_thresholds" in {c["name"] for c in inspect(conn).get_columns("cameras")}
+        assert "cleared_at" in {c["name"] for c in inspect(conn).get_columns("alerts")}
+        assert migrate(conn) == []
+
+
+class FlakyStorage(CountingStorage):
+    """First write fails; an alert episode is already open from before a restart."""
+
+    def __init__(self):
+        super().__init__()
+        self.attempts = 0
+
+    async def save_analytics(self, payload):
+        self.attempts += 1
+        if self.attempts == 1:
+            return False
+        self.saved += 1
+        return True
+
+    async def open_alert_cameras(self):
+        return {"cam-1"}
+
+
+@pytest.mark.asyncio
+async def test_failed_write_is_retried_and_open_episode_is_not_alerted_again():
+    manager = type("M", (), {"_pipelines": {"cam-1": FrozenPipeline()}})()
+    storage = FlakyStorage()
+    stop = asyncio.Event()
+    task = asyncio.create_task(persistence_loop(manager, storage, stop))
+    await asyncio.sleep(2.3)
+    stop.set()
+    await task
+    assert storage.attempts == 2 and storage.saved == 1
+    assert storage.alerts == 0
+
+
+def test_alerts_use_people_count_not_display_density():
+    from app.services.storage_service import StorageService
+
+    storage = StorageService(Settings(alert_people_threshold=6))
+    assert not storage.exceeds_alert_threshold({"people_count": 3, "max_density": 1.0})
+    assert storage.exceeds_alert_threshold({"people_count": 6, "max_density": 0.1})

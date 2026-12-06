@@ -107,8 +107,12 @@ export const HeatmapPanel: React.FC = () => {
     setBusy(true);
     setFormError(null);
     try {
-      await heatmapApi.addCamera(payload);
+      const added = await heatmapApi.addCamera(payload);
       setSelectedCameraId(payload.camera_id);
+      // Running now is not the same as saved: say so when the database did not take it.
+      if (added.persisted === false) {
+        setFormError("Camera is running, but its settings were not saved. It will not come back after a restart.");
+      }
       setForm({
         camera_id: "",
         name: "",
@@ -128,7 +132,10 @@ export const HeatmapPanel: React.FC = () => {
   // Handle Remove Camera
   const handleRemoveCamera = async (id: string) => {
     try {
-      await heatmapApi.removeCamera(id);
+      const removed = await heatmapApi.removeCamera(id);
+      if (!removed.persisted) {
+        setFormError(removed.warning || "Camera stopped, but the change was not saved. It will return after a restart.");
+      }
       if (selectedCameraId === id) {
         setSelectedCameraId(null);
       }

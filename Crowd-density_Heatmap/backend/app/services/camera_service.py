@@ -60,24 +60,40 @@ class CameraManager:
         self._pipelines: dict[str, CameraPipeline] = {}
         self._lock = threading.Lock()
 
+    def stage(
+        self, camera_id: str, source: str, crowd_thresholds: dict | None = None
+    ) -> CameraPipeline:
+        """Build and start a pipeline without publishing it. The current feed keeps running."""
+        with self._lock:
+            if (
+                camera_id not in self._pipelines
+                and len(self._pipelines) >= self.settings.max_cameras
+            ):
+                raise CameraLimitReached(f"Maximum of {self.settings.max_cameras} cameras reached")
+        pipeline = CameraPipeline(
+            camera_id, source, self.settings, crowd_thresholds=crowd_thresholds
+        )
+        pipeline.start()
+        return pipeline
+
+    def commit(self, camera_id: str, pipeline: CameraPipeline) -> None:
+        """Publish a staged pipeline and stop the one it replaces."""
+        with self._lock:
+            replacing = self._pipelines.get(camera_id)
+            self._pipelines[camera_id] = pipeline
+        if replacing is not None and replacing is not pipeline:
+            replacing.stop()
+
+    @staticmethod
+    def discard(pipeline: CameraPipeline) -> None:
+        pipeline.stop()
+
     def add(
         self, camera_id: str, source: str, crowd_thresholds: dict | None = None
     ) -> CameraPipeline:
-        with self._lock:
-            replacing = self._pipelines.get(camera_id)
-            if replacing is None and len(self._pipelines) >= self.settings.max_cameras:
-                raise CameraLimitReached(
-                    f"Maximum of {self.settings.max_cameras} cameras reached"
-                )
-            # Build the replacement first; if it fails (bad model, bad source) the
-            # existing feed keeps running untouched.
-            pipeline = CameraPipeline(
-                camera_id, source, self.settings, crowd_thresholds=crowd_thresholds
-            )
-            pipeline.start()
-            self._pipelines[camera_id] = pipeline
-        if replacing is not None:
-            replacing.stop()
+        """Stage and publish at once. Used at startup, where there is no feed to protect."""
+        pipeline = self.stage(camera_id, source, crowd_thresholds)
+        self.commit(camera_id, pipeline)
         return pipeline
 
     def remove(self, camera_id: str) -> None:
