@@ -7,7 +7,9 @@ this manager; it never touches pipelines directly.
 
 from __future__ import annotations
 
+import asyncio
 import threading
+from collections import defaultdict
 from pathlib import Path
 
 from app.core.config import Settings, get_settings
@@ -27,6 +29,10 @@ class CameraLimitReached(Exception):
 
 class InvalidSource(Exception):
     pass
+
+
+class Superseded(Exception):
+    """A newer add, replace or remove for the same camera arrived while this one was waiting."""
 
 
 def validate_source(source: str, settings: Settings) -> str:
@@ -58,34 +64,70 @@ class CameraManager:
     def __init__(self, settings: Settings | None = None):
         self.settings = settings or get_settings()
         self._pipelines: dict[str, CameraPipeline] = {}
+        self._staged: dict[int, str] = {}  # id(pipeline) -> camera id, reserved against the limit
+        self._generation: dict[str, int] = defaultdict(int)
+        self._locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
         self._lock = threading.Lock()
+
+    # Every add, replace or remove takes a new generation at once. A staged pipeline may only be
+    # published if no newer request has started since, so the latest request always wins.
+    def begin(self, camera_id: str) -> int:
+        with self._lock:
+            self._generation[camera_id] += 1
+            return self._generation[camera_id]
+
+    def generation(self, camera_id: str) -> int:
+        return self._generation[camera_id]
+
+    def touched(self, camera_id: str) -> bool:
+        """True once an operator request has acted on this camera in this process."""
+        return self._generation[camera_id] > 0
+
+    def lifecycle_lock(self, camera_id: str) -> asyncio.Lock:
+        """Held while a request publishes and saves its outcome, so runtime and database agree."""
+        return self._locks[camera_id]
 
     def stage(
         self, camera_id: str, source: str, crowd_thresholds: dict | None = None
     ) -> CameraPipeline:
         """Build and start a pipeline without publishing it. The current feed keeps running."""
         with self._lock:
-            if (
-                camera_id not in self._pipelines
-                and len(self._pipelines) >= self.settings.max_cameras
-            ):
+            ids = set(self._pipelines) | set(self._staged.values())
+            if camera_id not in ids and len(ids) >= self.settings.max_cameras:
                 raise CameraLimitReached(f"Maximum of {self.settings.max_cameras} cameras reached")
-        pipeline = CameraPipeline(
-            camera_id, source, self.settings, crowd_thresholds=crowd_thresholds
-        )
-        pipeline.start()
+            pipeline = CameraPipeline(
+                camera_id, source, self.settings, crowd_thresholds=crowd_thresholds
+            )
+            self._staged[id(pipeline)] = camera_id
+        try:
+            pipeline.start()
+        except Exception:
+            self.discard(pipeline)
+            raise
         return pipeline
 
-    def commit(self, camera_id: str, pipeline: CameraPipeline) -> None:
-        """Publish a staged pipeline and stop the one it replaces."""
+    def commit(
+        self, camera_id: str, pipeline: CameraPipeline, generation: int | None = None
+    ) -> None:
+        """Publish a staged pipeline and stop the one it replaces, unless a newer request won."""
         with self._lock:
-            replacing = self._pipelines.get(camera_id)
-            self._pipelines[camera_id] = pipeline
+            if generation is not None and generation != self._generation[camera_id]:
+                superseded = True
+            else:
+                superseded = False
+                self._staged.pop(id(pipeline), None)
+                replacing = self._pipelines.get(camera_id)
+                self._pipelines[camera_id] = pipeline
+        if superseded:
+            self.discard(pipeline)
+            raise Superseded(camera_id)
         if replacing is not None and replacing is not pipeline:
             replacing.stop()
 
-    @staticmethod
-    def discard(pipeline: CameraPipeline) -> None:
+    def discard(self, pipeline: CameraPipeline) -> None:
+        """Stop a staged pipeline that will not be published and free its reserved slot."""
+        with self._lock:
+            self._staged.pop(id(pipeline), None)
         pipeline.stop()
 
     def add(
@@ -127,6 +169,7 @@ class CameraManager:
             for pipeline in self._pipelines.values():
                 pipeline.stop()
             self._pipelines.clear()
+            self._staged.clear()
 
 
 # Process-wide singleton (simple DI seam — overridable in tests).

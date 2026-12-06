@@ -14,6 +14,7 @@ from sqlalchemy.engine import Connection
 MIGRATIONS: list[tuple[int, str, str, str]] = [
     (1, "cameras", "crowd_thresholds", "JSON"),
     (2, "alerts", "cleared_at", "TIMESTAMP WITH TIME ZONE"),
+    (3, "frame_analytics", "source_kind", "VARCHAR(16)"),
 ]
 
 

@@ -102,7 +102,7 @@ class FrozenPipeline:
         return {"camera_id": "cam-1", "timestamp": 1.0, "people_count": 999, "max_density": 1.0}
 
     def snapshot_status(self):
-        return {"fps": 0.0}
+        return {"fps": 0.0, "source_kind": "device"}
 
 
 class CountingStorage:
@@ -110,26 +110,24 @@ class CountingStorage:
         self.settings = Settings(analytics_persist_interval=1, target_fps=100)
         self.saved = 0
         self.alerts = 0
+        self.cached = 0
 
-    async def save_analytics(self, payload):
+    async def cache_latest(self, payload):
+        self.cached += 1
+
+    async def save_sample(self, payload, transition=None):
         self.saved += 1
+        self.alerts += transition == "open"
         return True
 
     async def open_alert_cameras(self):
         return set()
-
-    async def close_alert_episode(self, camera_id):
-        return True
 
     def exceeds_alert_threshold(self, payload):
         return True
 
     def below_rearm_threshold(self, payload):
         return False
-
-    async def maybe_raise_alert(self, payload):
-        self.alerts += 1
-        return object()
 
 
 @pytest.mark.asyncio
@@ -255,9 +253,11 @@ def test_migrations_add_missing_columns_once():
     with engine.begin() as conn:
         conn.execute(text("CREATE TABLE cameras (id INTEGER PRIMARY KEY, camera_id TEXT)"))
         conn.execute(text("CREATE TABLE alerts (id INTEGER PRIMARY KEY, camera_id TEXT)"))
+        conn.execute(text("CREATE TABLE frame_analytics (id INTEGER PRIMARY KEY, camera_id TEXT)"))
         assert migrate(conn) == [v for v, *_ in MIGRATIONS]
         assert "crowd_thresholds" in {c["name"] for c in inspect(conn).get_columns("cameras")}
         assert "cleared_at" in {c["name"] for c in inspect(conn).get_columns("alerts")}
+        assert "source_kind" in {c["name"] for c in inspect(conn).get_columns("frame_analytics")}
         assert migrate(conn) == []
 
 
@@ -268,12 +268,11 @@ class FlakyStorage(CountingStorage):
         super().__init__()
         self.attempts = 0
 
-    async def save_analytics(self, payload):
+    async def save_sample(self, payload, transition=None):
         self.attempts += 1
         if self.attempts == 1:
             return False
-        self.saved += 1
-        return True
+        return await super().save_sample(payload, transition)
 
     async def open_alert_cameras(self):
         return {"cam-1"}
@@ -298,3 +297,221 @@ def test_alerts_use_people_count_not_display_density():
     storage = StorageService(Settings(alert_people_threshold=6))
     assert not storage.exceeds_alert_threshold({"people_count": 3, "max_density": 1.0})
     assert storage.exceeds_alert_threshold({"people_count": 6, "max_density": 0.1})
+
+
+async def _run_loop(manager, storage, seconds):
+    stop = asyncio.Event()
+    task = asyncio.create_task(persistence_loop(manager, storage, stop))
+    await asyncio.sleep(seconds)
+    stop.set()
+    await task
+
+
+class AlertWriteFails(CountingStorage):
+    """The frame whose alert is opened fails once; the sample must not be marked done without it."""
+
+    def __init__(self):
+        super().__init__()
+        self.calls = []
+
+    async def save_sample(self, payload, transition=None):
+        self.calls.append(transition)
+        if len(self.calls) == 1:
+            return False
+        return await super().save_sample(payload, transition)
+
+
+@pytest.mark.asyncio
+async def test_a_failed_alert_change_retries_the_same_frame_with_it():
+    manager = type("M", (), {"_pipelines": {"cam-1": FrozenPipeline()}})()
+    storage = AlertWriteFails()
+    await _run_loop(manager, storage, 2.3)
+    assert storage.calls == ["open", "open"]
+    assert storage.saved == 1 and storage.alerts == 1
+
+
+class EpisodesUnknown(CountingStorage):
+    """The database can not say which episodes are open yet; nothing is saved until it can."""
+
+    def __init__(self):
+        super().__init__()
+        self.asks = 0
+
+    async def open_alert_cameras(self):
+        self.asks += 1
+        return None if self.asks == 1 else {"cam-1"}
+
+
+@pytest.mark.asyncio
+async def test_open_episodes_are_known_before_any_alert_is_decided():
+    manager = type("M", (), {"_pipelines": {"cam-1": FrozenPipeline()}})()
+    storage = EpisodesUnknown()
+    await _run_loop(manager, storage, 2.3)
+    assert storage.cached == 1  # first pass only refreshed the cache
+    assert storage.saved == 1 and storage.alerts == 0  # the open episode was not alerted again
+
+
+def _create(cam="cam-1", source="0", **kw):
+    from app.database.schemas import CameraCreate
+
+    return CameraCreate(camera_id=cam, name="x", source=source, **kw)
+
+
+class SlowPipeline(StagedPipeline):
+    """Streams only once released, so a request can be caught while it waits."""
+
+    gate: asyncio.Event | None = None
+
+    def snapshot_status(self):
+        status = super().snapshot_status()
+        if self.gate is not None and not self.gate.is_set():
+            status["state"] = "starting"
+        return status
+
+
+class RecordingStorage(NoDbStorage):
+    def __init__(self):
+        super().__init__()
+        self.enabled = {}
+        self.pending = {}
+
+    async def upsert_camera(self, data):
+        self.saved.append(data)
+        self.enabled[data["camera_id"]] = data["enabled"]
+        return True
+
+    async def set_camera_enabled(self, camera_id, enabled):
+        self.enabled[camera_id] = enabled
+        return True
+
+    def has_pending(self, camera_id):
+        return False
+
+    async def drop_cached_latest(self, camera_id):
+        pass
+
+
+@pytest.mark.asyncio
+async def test_removal_beats_a_replacement_that_started_earlier(monkeypatch, settings):
+    from fastapi import HTTPException
+
+    from app.api.camera import add_camera, remove_camera
+
+    monkeypatch.setattr(camera_service, "CameraPipeline", SlowPipeline)
+    SlowPipeline.gate = asyncio.Event()
+    settings.replace_ready_seconds = 5
+    manager = CameraManager(settings)
+    manager.add("cam-1", "0")
+    storage = RecordingStorage()
+
+    replace = asyncio.create_task(add_camera(_create(source="1"), manager, storage))
+    await asyncio.sleep(0.1)
+    await remove_camera(type("R", (), {"camera_id": "cam-1"})(), manager, storage)
+    SlowPipeline.gate.set()
+    with pytest.raises(HTTPException) as lost:
+        await replace
+    assert lost.value.status_code == 409
+    assert manager.get_optional("cam-1") is None
+    assert storage.enabled["cam-1"] is False and storage.saved == []
+    assert manager._staged == {}  # the candidate was stopped and its slot freed
+
+
+@pytest.mark.asyncio
+async def test_the_later_of_two_replacements_wins_and_a_cancelled_one_leaves_nothing(
+    monkeypatch, settings
+):
+    from fastapi import HTTPException
+
+    from app.api.camera import add_camera
+
+    monkeypatch.setattr(camera_service, "CameraPipeline", SlowPipeline)
+    SlowPipeline.gate = asyncio.Event()
+    settings.replace_ready_seconds = 5
+    manager = CameraManager(settings)
+    manager.add("cam-1", "0")
+    storage = RecordingStorage()
+
+    first = asyncio.create_task(add_camera(_create(source="1"), manager, storage))
+    await asyncio.sleep(0.05)
+    second = asyncio.create_task(add_camera(_create(source="2"), manager, storage))
+    await asyncio.sleep(0.05)
+    SlowPipeline.gate.set()
+    await second
+    with pytest.raises(HTTPException):
+        await first
+    assert manager.get("cam-1").source == "2"
+    assert [d["source"] for d in storage.saved] == ["2"]
+
+    SlowPipeline.gate = asyncio.Event()
+    cancelled = asyncio.create_task(add_camera(_create(source="3"), manager, storage))
+    await asyncio.sleep(0.05)
+    staged = next(iter(manager._staged))
+    cancelled.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await cancelled
+    assert manager._staged == {} and staged is not None
+    assert manager.get("cam-1").source == "2"
+
+
+class OutageStorage:
+    """A database that is down at boot and comes back later."""
+
+    def __init__(self, saved):
+        self._redis = object()
+        self.schema_ready = False
+        self.cameras_restored = False
+        self.pending = {}
+        self._db_ok = False
+        self.saved_rows = saved
+        self.writes = []
+
+    async def connect_redis(self):
+        pass
+
+    def _note_db_error(self, exc):
+        self._db_ok = False
+
+    async def list_cameras(self, strict=False):
+        return self.saved_rows
+
+    async def upsert_camera(self, data):
+        self.writes.append(data)
+        self.pending.pop(data["camera_id"], None)
+        return True
+
+    async def set_camera_enabled(self, camera_id, enabled):
+        self.writes.append((camera_id, enabled))
+        self.pending.pop(camera_id, None)
+        return True
+
+
+@pytest.mark.asyncio
+async def test_saved_cameras_come_back_when_the_database_returns(monkeypatch, settings):
+    from app.database import session
+    from app.services.storage_service import reconcile
+
+    monkeypatch.setattr(camera_service, "CameraPipeline", StagedPipeline)
+    db_up = False
+
+    async def init_db():
+        if not db_up:
+            raise ConnectionError("postgres is down")
+
+    monkeypatch.setattr(session, "init_db", init_db)
+    row = type("Cam", (), {"enabled": True, "source": "0", "crowd_thresholds": {"crowded": 9}})
+    rows = [type("A", (row,), {"camera_id": "cam-a"}), type("B", (row,), {"camera_id": "cam-b"})]
+    storage = OutageStorage(rows)
+    manager = CameraManager(settings)
+
+    assert await reconcile(manager, storage) is False
+    assert manager.list_ids() == []
+    # An operator retires cam-b while the database is down; that must survive the recovery.
+    manager.begin("cam-b")
+    storage.pending["cam-b"] = False
+
+    db_up = True
+    assert await reconcile(manager, storage) is True
+    assert manager.list_ids() == ["cam-a"]
+    assert manager.get("cam-a").thresholds == {"crowded": 9}
+    assert ("cam-b", False) in storage.writes
+    assert await reconcile(manager, storage) is True and manager.list_ids() == ["cam-a"]
