@@ -6,17 +6,21 @@ intervals (default: every 2 minutes / 120 seconds) along with dynamic geographic
 
 CSV Format:
     Serial Number, Date, Time, Timestamp, People Count, Camera ID, Location, Latitude, Longitude,
-    Count Status, Location Source
+    Count Status, Location Source, Captured At
 
     People Count is empty when no current reading was available (Count Status says why);
-    it is never written as 0. Location fields are empty when no location source is known.
+    it is never written as 0. Captured At is when the camera took the frame behind the count.
+    The location comes from exactly one source you choose (--location-source): "fixed" uses
+    --lat/--lon (or GEO_LATITUDE/GEO_LONGITUDE), "gps" uses the camera's own recent fix and is
+    left empty when there is none. One never stands in for the other.
     The same CSV encoding is used for the file, stdout and the serial port.
 
 Features:
     - Auto-increments serial numbers.
     - Generates date (YYYY-MM-DD) and time (HH:MM:SS).
     - Logs people count fetched from live CrowdVision backend API.
-    - Uses the camera's own recent GPS fix when the dashboard reported one, else the location you pass.
+    - Uses either a fixed surveyed location or the camera's own recent GPS fix, never a mix.
+    - Sends HTTP basic credentials (--auth or CROWDVISION_AUTH) when the API sits behind a login.
     - Appends data to a CSV file every 2 minutes.
     - Prints CSV data to stdout for piping to serial ports or external IEEE interfaces.
     - Optional direct Serial Port support (via pySerial) to transmit data to IEEE hardware ports.
@@ -25,8 +29,11 @@ Usage:
     # Run continuous logger with dynamic location detection (every 2 minutes)
     python3 ieee_csv_logger.py
 
-    # Specify custom location coordinates and location name
+    # A camera at a surveyed, fixed position
     python3 ieee_csv_logger.py --location "Main Gate Campus" --lat 18.5204 --lon 73.8567
+
+    # A phone camera that reports its own GPS fix
+    python3 ieee_csv_logger.py --location-source gps --camera-id phone_1
 
     # Specify custom interval (120 seconds) and custom output file
     python3 ieee_csv_logger.py --interval 120 --output ieee_geo_data.csv
@@ -41,6 +48,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import base64
 import csv
 import io
 import json
@@ -55,6 +63,7 @@ import urllib.request
 DEFAULT_API_URL = os.getenv("CROWDVISION_API_URL", "http://localhost:8000/api/v1")
 DEFAULT_OUTPUT_FILE = os.getenv("IEEE_OUTPUT_FILE", "ieee_people_count.csv")
 DEFAULT_INTERVAL_SECONDS = int(os.getenv("IEEE_LOG_INTERVAL", "120"))  # 2 minutes
+DEFAULT_AUTH = os.getenv("CROWDVISION_AUTH")  # "user:password" for a CrowdVision behind basic auth
 
 
 CSV_HEADERS = [
@@ -69,21 +78,36 @@ CSV_HEADERS = [
     "Longitude",
     "Count_Status",
     "Location_Source",
+    "Captured_At",
 ]
+
+_auth_header: str | None = None
+
+
+def set_auth(credentials: str | None) -> None:
+    """Send HTTP basic credentials ("user:password") with every API request."""
+    global _auth_header
+    _auth_header = "Basic " + base64.b64encode(credentials.encode()).decode() if credentials else None
+
+
+def _get_json(url: str, timeout: float):
+    headers = {"User-Agent": "IEEE-CSV-Logger/1.0"}
+    if _auth_header:
+        headers["Authorization"] = _auth_header
+    with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
 
 
 def fetch_camera_location(api_url: str, camera_id: str) -> dict:
     """The camera's own recent GPS fix from the backend, or {} when there is none."""
     url = f"{api_url.rstrip('/')}/location/current?camera_id={urllib.parse.quote(camera_id)}"
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": "IEEE-CSV-Logger/1.0"})
-        with urllib.request.urlopen(req, timeout=3) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            return {
-                "location": data.get("location") or "",
-                "latitude": round(float(data["latitude"]), 6),
-                "longitude": round(float(data["longitude"]), 6),
-            }
+        data = _get_json(url, timeout=3)
+        return {
+            "location": data.get("location") or "",
+            "latitude": round(float(data["latitude"]), 6),
+            "longitude": round(float(data["longitude"]), 6),
+        }
     except Exception:
         return {}
 
@@ -91,69 +115,55 @@ def fetch_camera_location(api_url: str, camera_id: str) -> dict:
 def resolve_current_location(
     api_url: str,
     camera_id: str,
-    cli_loc: str | None,
-    cli_lat: float | None,
-    cli_lon: float | None,
-    cam_meta: dict,
+    source: str,
+    name: str | None,
+    latitude: float | None,
+    longitude: float | None,
 ) -> tuple[str, float | None, float | None, str]:
-    """Where this camera is, and where that came from.
+    """Where this camera is, from the one source chosen.
 
-    Priority: CLI arguments > the camera's recent GPS fix > saved camera metadata > GEO_* env vars.
-    With none of them the location is left empty rather than guessed (no IP geolocation).
+    "fixed" returns the surveyed position given at startup. "gps" returns the camera's recent
+    fix, or empty fields with source "gps_unavailable"; it never falls back to another source.
     """
-    if cli_lat is not None and cli_lon is not None:
-        return cli_loc or "", cli_lat, cli_lon, "cli"
+    if source == "fixed":
+        return name or "", latitude, longitude, "fixed"
     fix = fetch_camera_location(api_url, camera_id)
     if fix:
-        return cli_loc or fix["location"], fix["latitude"], fix["longitude"], "camera_gps"
-    if cam_meta.get("latitude") is not None and cam_meta.get("longitude") is not None:
-        return cli_loc or cam_meta.get("location") or "", cam_meta["latitude"], cam_meta["longitude"], "camera_config"
-    env_lat, env_lon = os.getenv("GEO_LATITUDE"), os.getenv("GEO_LONGITUDE")
-    if env_lat and env_lon:
-        return cli_loc or os.getenv("GEO_LOCATION", ""), float(env_lat), float(env_lon), "env"
-    return cli_loc or "", None, None, "unknown"
+        return name or fix["location"], fix["latitude"], fix["longitude"], "camera_gps"
+    return name or "", None, None, "gps_unavailable"
 
 
-def get_active_camera_id(api_url: str) -> tuple[str, dict]:
-    """Fetch active camera_id and optional location metadata from backend API."""
+def get_active_camera_id(api_url: str) -> str:
+    """The first camera the backend lists, or "CAM" when it cannot be reached."""
     url = f"{api_url.rstrip('/')}/camera/list"
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": "IEEE-CSV-Logger/1.0"})
-        with urllib.request.urlopen(req, timeout=5) as resp:
-            if resp.status == 200:
-                data = json.loads(resp.read().decode("utf-8"))
-                if isinstance(data, list) and len(data) > 0:
-                    cam = data[0]
-                    cam_id = str(cam.get("camera_id", "CAM"))
-                    meta = {
-                        "location": cam.get("location"),
-                        "latitude": cam.get("latitude"),
-                        "longitude": cam.get("longitude"),
-                    }
-                    return cam_id, meta
+        data = _get_json(url, timeout=5)
+        if isinstance(data, list) and data:
+            return str(data[0].get("camera_id", "CAM"))
     except Exception as err:
         print(f"[Warning] Could not auto-detect camera from {url}: {err}", file=sys.stderr)
-    return "CAM", {}
+    return "CAM"
 
 
-def fetch_people_count(api_url: str, camera_id: str) -> tuple[int | None, str]:
-    """Current people count and a status. The count is None whenever no current reading exists."""
+def fetch_people_count(api_url: str, camera_id: str) -> tuple[int | None, str, str | None]:
+    """Current count, a status and when the frame was captured. Count is None with no current reading."""
     url = f"{api_url.rstrip('/')}/analytics/current?camera_id={urllib.parse.quote(camera_id)}&fresh=true"
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": "IEEE-CSV-Logger/1.0"})
-        with urllib.request.urlopen(req, timeout=5) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            count = data.get("people_count")
-            if not isinstance(count, int):
-                return None, "invalid_reading"
-            return count, "recording" if data.get("source_kind") == "file" else "ok"
+        data = _get_json(url, timeout=5)
+        count = data.get("people_count")
+        if not isinstance(count, int):
+            return None, "invalid_reading", None
+        status = "recording" if data.get("source_kind") == "file" else "ok"
+        return count, status, data.get("timestamp")
     except urllib.error.HTTPError as err:
-        status = {404: "camera_not_running", 409: "camera_not_streaming"}.get(err.code, f"http_{err.code}")
+        status = {401: "unauthorized", 404: "camera_not_running", 409: "camera_not_streaming"}.get(
+            err.code, f"http_{err.code}"
+        )
         print(f"[Notice] No current count for '{camera_id}': {status}.", file=sys.stderr)
-        return None, status
+        return None, status, None
     except Exception as err:
         print(f"[Warning] Could not reach the analytics API ({err}).", file=sys.stderr)
-        return None, "api_unreachable"
+        return None, "api_unreachable", None
 
 
 def get_next_serial_number(filepath: str) -> int:
@@ -195,13 +205,19 @@ def initialize_csv(filepath: str) -> None:
             with open(filepath, "r", encoding="utf-8") as f:
                 reader = csv.reader(f)
                 header = next(reader, None)
-            if not header or any(h not in header for h in CSV_HEADERS):
-                with open(filepath, "r", encoding="utf-8") as f:
-                    lines = f.readlines()
-                lines[0] = encode_row(CSV_HEADERS) + "\n"
-                with open(filepath, "w", encoding="utf-8") as f:
-                    f.writelines(lines)
-                print(f"[Info] Updated CSV header in '{filepath}' to include location fields.", file=sys.stderr)
+            if header != CSV_HEADERS:
+                if header and header != CSV_HEADERS[: len(header)]:
+                    raise ValueError(f"unrecognised columns {header}; move the file aside and start a new one")
+                # Older files lack the newest columns: pad every row so columns stay aligned.
+                with open(filepath, "r", encoding="utf-8", newline="") as f:
+                    rows = [r for r in csv.reader(f) if r][1:]
+                tmp = f"{filepath}.tmp"
+                with open(tmp, "w", encoding="utf-8", newline="") as f:
+                    f.write(encode_row(CSV_HEADERS) + "\n")
+                    for r in rows:
+                        f.write(encode_row(r + [""] * (len(CSV_HEADERS) - len(r))) + "\n")
+                os.replace(tmp, filepath)
+                print(f"[Info] Added the new columns to '{filepath}'.", file=sys.stderr)
         except Exception as err:
             print(f"[Warning] Error verifying CSV header in '{filepath}': {err}", file=sys.stderr)
 
@@ -224,6 +240,7 @@ def log_entry(
     location_source: str,
     output_file: str,
     serial_connection=None,
+    captured_at: str | None = None,
 ) -> tuple[int, str]:
     """Write one entry to the CSV file, stdout and the optional serial port, all with the same encoding."""
     now = datetime.now()
@@ -239,6 +256,7 @@ def log_entry(
         longitude,
         count_status,
         location_source,
+        captured_at,
     ]
     csv_line = encode_row(row)
 
@@ -285,7 +303,19 @@ def main() -> None:
     parser.add_argument(
         "-l", "--location",
         default=None,
-        help="Geographical location name (e.g. 'Campus Gate'). Defaults to dynamic location."
+        help="Location name (e.g. 'Campus Gate')."
+    )
+    parser.add_argument(
+        "--location-source",
+        choices=["fixed", "gps"],
+        default="fixed",
+        help="fixed: the surveyed --lat/--lon (or GEO_LATITUDE/GEO_LONGITUDE). "
+        "gps: the camera's own recent fix, empty when there is none. Never mixed."
+    )
+    parser.add_argument(
+        "--auth",
+        default=DEFAULT_AUTH,
+        help="user:password for a CrowdVision API behind basic auth (default: CROWDVISION_AUTH)"
     )
     parser.add_argument(
         "--lat", "--latitude",
@@ -324,6 +354,16 @@ def main() -> None:
     )
 
     args = parser.parse_args()
+    set_auth(args.auth)
+    if args.location_source == "fixed":
+        if args.latitude is None and os.getenv("GEO_LATITUDE"):
+            args.latitude = float(os.environ["GEO_LATITUDE"])
+            args.longitude = float(os.getenv("GEO_LONGITUDE", "nan"))
+            args.location = args.location or os.getenv("GEO_LOCATION")
+        if args.latitude is None or args.longitude is None or args.longitude != args.longitude:
+            parser.error("--location-source fixed needs --lat and --lon (or GEO_LATITUDE and GEO_LONGITUDE)")
+        if not (-90 <= args.latitude <= 90 and -180 <= args.longitude <= 180):
+            parser.error("--lat must be within ±90 and --lon within ±180")
 
     # Initialize Serial Port connection if specified
     ser = None
@@ -339,15 +379,11 @@ def main() -> None:
             print(f"[Error] Failed to open serial port '{args.serial_port}': {err}", file=sys.stderr)
             sys.exit(1)
 
-    # Determine Camera ID & location metadata
-    camera_id = args.camera_id
-    cam_meta = {}
-    if not camera_id:
-        camera_id, cam_meta = get_active_camera_id(args.api_url)
+    camera_id = args.camera_id or get_active_camera_id(args.api_url)
 
     # Resolve initial location
     location_name, latitude, longitude, location_source = resolve_current_location(
-        args.api_url, camera_id, args.location, args.latitude, args.longitude, cam_meta
+        args.api_url, camera_id, args.location_source, args.location, args.latitude, args.longitude
     )
 
     # Prepare CSV file
@@ -364,12 +400,12 @@ def main() -> None:
     print(f"--------------------------------------------------", file=sys.stderr)
 
     if args.run_once:
-        count, count_status = fetch_people_count(args.api_url, camera_id)
+        count, count_status, captured_at = fetch_people_count(args.api_url, camera_id)
         location_name, latitude, longitude, location_source = resolve_current_location(
-            args.api_url, camera_id, args.location, args.latitude, args.longitude, cam_meta
+            args.api_url, camera_id, args.location_source, args.location, args.latitude, args.longitude
         )
         log_entry(serial_no, count, count_status, camera_id, location_name, latitude, longitude,
-                  location_source, args.output, ser)
+                  location_source, args.output, ser, captured_at)
         print(f"[Info] Completed run-once task.", file=sys.stderr)
         return
 
@@ -381,13 +417,13 @@ def main() -> None:
                 time.sleep(args.interval)
             first_run = False
 
-            count, count_status = fetch_people_count(args.api_url, camera_id)
+            count, count_status, captured_at = fetch_people_count(args.api_url, camera_id)
             location_name, latitude, longitude, location_source = resolve_current_location(
-                args.api_url, camera_id, args.location, args.latitude, args.longitude, cam_meta
+                args.api_url, camera_id, args.location_source, args.location, args.latitude, args.longitude
             )
             serial_no, _ = log_entry(
                 serial_no, count, count_status, camera_id, location_name, latitude, longitude,
-                location_source, args.output, ser,
+                location_source, args.output, ser, captured_at,
             )
 
     except KeyboardInterrupt:

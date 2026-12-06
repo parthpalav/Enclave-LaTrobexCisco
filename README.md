@@ -749,7 +749,7 @@ HTTP: `POST /relay/auth/login`, `POST /relay/auth/logout`, `GET /relay/auth/sess
 | GET | `/heatmap/latest` | Latest heatmap frame as base64 JPEG |
 | GET | `/stream/mjpeg?camera_id=&kind=overlay\|raw` | MJPEG stream |
 | WS | `/stream/live?camera_id=` | JSON frames; follows a replaced camera, closes with 4404 when it is removed |
-| POST/GET | `/location/update`, `/location/current?camera_id=` | Device GPS location for one camera, kept for an hour, for the CSV logger |
+| POST/GET | `/location/update`, `/location/current?camera_id=` | Device GPS location for one running camera (404 otherwise), kept for an hour, for the CSV logger |
 
 Replacing a camera starts the new source first and swaps only once it streams (`REPLACE_READY_SECONDS`, default 20). Full reference: [`Crowd-density_Heatmap/docs/API.md`](Crowd-density_Heatmap/docs/API.md).
 
@@ -757,10 +757,13 @@ Replacing a camera starts the new source first and swaps only once it streams (`
 
 ```bash
 source Crowd-density_Heatmap/backend/.venv/bin/activate
-python Crowd-density_Heatmap/ieee_csv_logger.py --interval 120 --output ieee_people_count.csv
+python Crowd-density_Heatmap/ieee_csv_logger.py --lat -37.72 --lon 145.05 --location "Main gate"
+python Crowd-density_Heatmap/ieee_csv_logger.py --location-source gps --camera-id phone_1
 ```
 
-The logger appends `Serial_Number, Date, Time, Timestamp, People_Count, Camera_ID, Location, Latitude, Longitude, Count_Status, Location_Source` every interval. When the engine is unreachable it writes an empty count with the reason in `Count_Status`, never a fake zero. Location comes from `--lat/--lon` or the camera's phone; there is no IP lookup. Options include `--camera-id`, `--location`, `--run-once`, and `--serial-port`/`--baudrate`. The output CSV is git-ignored.
+The logger appends `Serial_Number, Date, Time, Timestamp, People_Count, Camera_ID, Location, Latitude, Longitude, Count_Status, Location_Source, Captured_At` every interval (default 120 s). `Captured_At` is when the camera took the frame behind the count. When there is no current reading it writes an empty count with the reason in `Count_Status`, never a fake zero.
+
+Location comes from one source you pick, never a mix: `--location-source fixed` (default) needs a surveyed `--lat/--lon` (or `GEO_LATITUDE`/`GEO_LONGITUDE`); `--location-source gps` uses the camera's own recent phone fix and leaves the fields empty (`gps_unavailable`) when there is none. The location API only accepts fixes for cameras that are running. If CrowdVision sits behind the proxy's login, pass `--auth user:password` or set `CROWDVISION_AUTH`. Older CSV files are padded with the new columns on start. Other options: `--camera-id`, `--location`, `--run-once`, `--serial-port`/`--baudrate`. The output CSV is git-ignored.
 
 ### Standalone desktop pipeline
 
