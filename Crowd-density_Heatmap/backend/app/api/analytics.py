@@ -38,6 +38,8 @@ async def analytics_history(
     storage: StorageService = Depends(get_storage_service),
 ) -> list[AnalyticsOut]:
     """Return historical analytics for a camera over the last N minutes."""
+    if not storage.db_enabled:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "Analytics storage is unavailable")
     rows = await storage.analytics_history(camera_id, minutes=minutes, limit=limit)
     return [AnalyticsOut.model_validate(r) for r in rows]
 
@@ -49,5 +51,7 @@ async def list_alerts(
     storage: StorageService = Depends(get_storage_service),
 ) -> list[AlertOut]:
     """Return recent crowd alerts, optionally filtered by camera."""
+    if not storage.db_enabled:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "Analytics storage is unavailable")
     rows = await storage.list_alerts(camera_id=camera_id, limit=limit)
     return [AlertOut.model_validate(r) for r in rows]

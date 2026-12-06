@@ -15,7 +15,17 @@ import type { AddCameraPayload, CameraStatus } from "../../types/heatmap";
 import { heatmapApi } from "../../services/heatmapApi";
 import { useHeatmapStream } from "../../hooks/useHeatmapStream";
 
-const SAMPLE_VIDEO_PATH = "/Users/parthspalav/Downloads/video.mp4";
+// Resolved by the engine inside its approved media folder (the repository's data/ directory).
+const SAMPLE_VIDEO_PATH = "sample_crowd.mp4";
+
+const STATE_TEXT: Record<string, string> = {
+  starting: "Starting camera…",
+  capture_lost: "Camera stopped sending frames",
+  inference_failed: "Detection is failing on this feed",
+  source_unavailable: "Camera source could not be opened",
+  stopped: "Camera pipeline stopped",
+  disabled: "Camera is disabled",
+};
 
 export const HeatmapPanel: React.FC = () => {
   const [cameras, setCameras] = useState<CameraStatus[]>([]);
@@ -46,24 +56,10 @@ export const HeatmapPanel: React.FC = () => {
       const list = await heatmapApi.listCameras();
       setCameras(list);
       setApiOnline(true);
-      if (list.length > 0) {
-        setSelectedCameraId((cur) => cur ?? list[0].camera_id);
-      } else {
-        try {
-          const initCam = await heatmapApi.addCamera({
-            camera_id: "cam-main",
-            name: "Main CCTV Stream",
-            source: "0",
-            crowd_moderate_threshold: 3,
-            crowd_crowded_threshold: 6,
-            crowd_overcrowded_threshold: 12,
-          });
-          setCameras([initCam]);
-          setSelectedCameraId(initCam.camera_id);
-        } catch {
-          // Ignore auto-add errors if another instance added a camera concurrently
-        }
-      }
+      // Keep the selection only while that camera still exists. Never create cameras here.
+      setSelectedCameraId((cur) =>
+        cur && list.some((c) => c.camera_id === cur) ? cur : list[0]?.camera_id ?? null,
+      );
     } catch {
       setApiOnline(false);
     }
@@ -98,12 +94,16 @@ export const HeatmapPanel: React.FC = () => {
     const payload = {
       camera_id: form.camera_id || "cam-video",
       name: form.name || "Demo Video Stream",
-      source: form.source || SAMPLE_VIDEO_PATH,
+      source: form.source.trim(),
       crowd_moderate_threshold: form.crowd_moderate_threshold || 3,
       crowd_crowded_threshold: form.crowd_crowded_threshold || 6,
       crowd_overcrowded_threshold: form.crowd_overcrowded_threshold || 12,
     };
 
+    if (!payload.source) {
+      setFormError("Enter a camera source: a device number, a stream URL, or a file in the data folder.");
+      return;
+    }
     setBusy(true);
     setFormError(null);
     try {
@@ -138,8 +138,11 @@ export const HeatmapPanel: React.FC = () => {
     }
   };
 
-  const currentAnalytics = live.analytics;
-  const currentCount = currentAnalytics?.people_count ?? (live.status?.people_count ?? 0);
+  const camState = live.status?.state;
+  const isStreaming = live.connected && camState === "streaming";
+  const isRecording = live.status?.source_kind === "file";
+  const currentAnalytics = isStreaming ? live.analytics : undefined;
+  const currentCount = currentAnalytics?.people_count ?? null;
   const crowdLevel = currentAnalytics?.crowd_level ?? "low";
 
   const getCrowdBadgeColor = (level: string) => {
@@ -184,7 +187,7 @@ export const HeatmapPanel: React.FC = () => {
               )}
             </div>
             <p className="text-[11px] text-slate-400 font-medium">
-              YOLOv11 Medium · ByteTrack · Gaussian Density KDE
+              {live.status?.model ?? "YOLO"} · ByteTrack · Gaussian density
             </p>
           </div>
         </div>
@@ -314,10 +317,21 @@ export const HeatmapPanel: React.FC = () => {
               />
             )}
 
+            {!isStreaming && (
+              <div className="absolute inset-0 z-10 flex items-center justify-center bg-slate-950/70 p-4 text-center">
+                <div className="rounded-xl border border-amber-500/40 bg-slate-950/90 px-4 py-3 text-sm text-amber-200">
+                  <p className="font-bold">{live.connected ? STATE_TEXT[camState ?? "starting"] ?? "Waiting for frames" : "Not connected to the camera engine"}</p>
+                  <p className="text-xs text-slate-400">The last picture is hidden so it cannot be mistaken for live video.</p>
+                  {live.status?.last_error && <p className="mt-1 font-mono text-[10px] text-rose-300">{live.status.last_error}</p>}
+                </div>
+              </div>
+            )}
+
             {/* Floating Live Headcount Overlay Badge */}
             <div className="absolute top-4 left-4 bg-slate-950/85 border border-cyan-500/50 backdrop-blur-md px-3.5 py-1.5 rounded-xl text-xs font-mono text-cyan-300 flex items-center space-x-2.5 shadow-xl z-10">
               <span className="w-2.5 h-2.5 rounded-full bg-cyan-400 animate-ping" />
-              <span className="font-bold">HEADCOUNT: {currentCount} PPL</span>
+              <span className="font-bold">HEADCOUNT: {currentCount ?? "—"}</span>
+              {isRecording && <span className="rounded bg-amber-500/20 px-1.5 text-amber-300">RECORDED FILE</span>}
               <span className="text-slate-500">|</span>
               <span className="uppercase text-white font-semibold">
                 {crowdLevel}

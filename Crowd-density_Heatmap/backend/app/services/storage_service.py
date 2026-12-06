@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import select
@@ -25,6 +26,8 @@ from app.database.session import SessionLocal
 from app.services.camera_service import CameraManager
 
 logger = get_logger(__name__)
+
+DB_RETRY_SECONDS = 30.0
 
 
 class StorageService:
@@ -43,6 +46,7 @@ class StorageService:
     # ------------------------------------------------------------------ #
     def _note_db_error(self, exc: Exception) -> None:
         self._db_ok = False
+        self._db_failed_at = time.monotonic()
         if not self._db_warned:
             logger.warning(
                 "Database unavailable (%s). Analytics persistence is DISABLED for "
@@ -52,9 +56,18 @@ class StorageService:
             )
             self._db_warned = True
 
+    def _db_available(self) -> bool:
+        """A failure pauses writes, then storage retries instead of staying off for good."""
+        if self._db_ok:
+            return True
+        if time.monotonic() - getattr(self, "_db_failed_at", 0.0) >= DB_RETRY_SECONDS:
+            self._db_ok = True
+            self._db_warned = False
+        return self._db_ok
+
     @property
     def db_enabled(self) -> bool:
-        return self._db_ok
+        return self._db_available()
 
     async def connect_redis(self) -> None:
         try:
@@ -76,9 +89,9 @@ class StorageService:
     # ------------------------------------------------------------------ #
     # Camera metadata
     # ------------------------------------------------------------------ #
-    async def upsert_camera(self, data: dict) -> None:
-        if not self._db_ok:
-            return
+    async def upsert_camera(self, data: dict) -> bool:
+        if not self._db_available():
+            return False
         try:
             async with SessionLocal() as session:
                 existing = await session.scalar(
@@ -92,11 +105,31 @@ class StorageService:
                 else:
                     session.add(models.Camera(**data))
                 await session.commit()
+            return True
         except Exception as exc:  # noqa: BLE001
             self._note_db_error(exc)
+            return False
+
+    async def set_camera_enabled(self, camera_id: str, enabled: bool) -> bool:
+        """Retire or re-enable a camera without touching its analytics and alert history."""
+        if not self._db_available():
+            return False
+        try:
+            async with SessionLocal() as session:
+                cam = await session.scalar(
+                    select(models.Camera).where(models.Camera.camera_id == camera_id)
+                )
+                if cam is None:
+                    return False
+                cam.enabled = enabled
+                await session.commit()
+            return True
+        except Exception as exc:  # noqa: BLE001
+            self._note_db_error(exc)
+            return False
 
     async def delete_camera(self, camera_id: str) -> None:
-        if not self._db_ok:
+        if not self._db_available():
             return
         try:
             async with SessionLocal() as session:
@@ -110,7 +143,7 @@ class StorageService:
             self._note_db_error(exc)
 
     async def list_cameras(self) -> list[models.Camera]:
-        if not self._db_ok:
+        if not self._db_available():
             return []
         try:
             async with SessionLocal() as session:
@@ -127,7 +160,7 @@ class StorageService:
         # Always refresh the (optional) Redis cache, even without a database.
         await self._cache_latest(payload)
 
-        if not self._db_ok:
+        if not self._db_available():
             return
         try:
             record = models.FrameAnalytics(
@@ -172,7 +205,7 @@ class StorageService:
     async def analytics_history(
         self, camera_id: str, minutes: int = 60, limit: int = 500
     ) -> list[models.FrameAnalytics]:
-        if not self._db_ok:
+        if not self._db_available():
             return []
         try:
             since = datetime.now(UTC) - timedelta(minutes=minutes)
@@ -194,8 +227,18 @@ class StorageService:
     # ------------------------------------------------------------------ #
     # Alerts
     # ------------------------------------------------------------------ #
+    def exceeds_alert_threshold(self, payload: dict) -> bool:
+        return payload.get("people_count", 0) >= self.settings.alert_people_threshold or (
+            payload.get("max_density", 0.0) >= self.settings.alert_density_threshold
+        )
+
+    def below_rearm_threshold(self, payload: dict) -> bool:
+        return payload.get("people_count", 0) < 0.8 * self.settings.alert_people_threshold and (
+            payload.get("max_density", 0.0) < 0.8 * self.settings.alert_density_threshold
+        )
+
     async def maybe_raise_alert(self, payload: dict) -> models.Alert | None:
-        if not self._db_ok:
+        if not self._db_available():
             return None
         people = payload.get("people_count", 0)
         max_density = payload.get("max_density", 0.0)
@@ -235,7 +278,7 @@ class StorageService:
             return None
 
     async def list_alerts(self, camera_id: str | None = None, limit: int = 100):
-        if not self._db_ok:
+        if not self._db_available():
             return []
         try:
             async with SessionLocal() as session:
@@ -269,6 +312,8 @@ async def persistence_loop(
     settings = storage.settings
     period = max(0.5, settings.analytics_persist_interval / max(1, settings.target_fps))
     logger.info("Persistence loop started (every %.2fs)", period)
+    last_saved: dict[str, float] = {}
+    in_alert: dict[str, bool] = {}
 
     while not stop_event.is_set():
         try:
@@ -276,10 +321,22 @@ async def persistence_loop(
                 payload = pipeline.latest_analytics()
                 if not payload:
                     continue
+                cam = payload["camera_id"]
+                # A frozen feed republishes the same sample; store each sample once.
+                if last_saved.get(cam) == payload.get("timestamp"):
+                    continue
+                last_saved[cam] = payload.get("timestamp")
                 status = pipeline.snapshot_status()
                 payload = {**payload, "fps": status.get("fps", 0.0)}
                 await storage.save_analytics(payload)
-                await storage.maybe_raise_alert(payload)
+                # One alert per episode: raise on entering, re-arm only once the
+                # scene drops below 80% of the thresholds (hysteresis).
+                over = storage.exceeds_alert_threshold(payload)
+                if over and not in_alert.get(cam):
+                    if await storage.maybe_raise_alert(payload) is not None:
+                        in_alert[cam] = True
+                elif in_alert.get(cam) and storage.below_rearm_threshold(payload):
+                    in_alert[cam] = False
         except Exception:  # noqa: BLE001
             logger.exception("Persistence loop iteration failed")
 

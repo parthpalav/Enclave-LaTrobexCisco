@@ -18,7 +18,7 @@ from app.api import analytics, camera, health, location, stream
 from app.core.config import get_settings
 from app.core.logger import configure_logging, get_logger
 from app.database.session import init_db
-from app.services.camera_service import get_camera_manager
+from app.services.camera_service import get_camera_manager, validate_source
 from app.services.storage_service import get_storage_service, persistence_loop
 
 configure_logging()
@@ -46,6 +46,16 @@ async def lifespan(app: FastAPI):
 
     await storage.connect_redis()
     manager = get_camera_manager()
+
+    # Bring back cameras that were enabled before the restart.
+    for cam in await storage.list_cameras():
+        if not cam.enabled:
+            continue
+        try:
+            manager.add(cam.camera_id, validate_source(cam.source, manager.settings))
+            logger.info("Restored camera '%s'", cam.camera_id)
+        except Exception as exc:  # noqa: BLE001 - one bad camera must not block startup
+            logger.warning("Could not restore camera '%s': %s", cam.camera_id, exc)
 
     stop_event = asyncio.Event()
     task = asyncio.create_task(persistence_loop(manager, storage, stop_event))

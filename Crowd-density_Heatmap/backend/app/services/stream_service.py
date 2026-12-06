@@ -31,12 +31,23 @@ from app.utils.image import encode_jpeg, resize_keep
 logger = get_logger(__name__)
 
 
+NETWORK_SCHEMES = ("rtsp://", "rtsps://", "http://", "https://", "rtmp://")
+
+
 def _parse_source(source: str):
     """Interpret a source string as a webcam index or a URL/path."""
     s = source.strip()
     if s.isdigit():
         return int(s)
     return s
+
+
+def source_kind(source: str) -> str:
+    """'device', 'network' or 'file' — shown to operators so a recording never passes as live."""
+    parsed = _parse_source(source)
+    if isinstance(parsed, int):
+        return "device"
+    return "network" if parsed.lower().startswith(NETWORK_SCHEMES) else "file"
 
 
 class CameraPipeline:
@@ -51,6 +62,7 @@ class CameraPipeline:
     ):
         self.camera_id = camera_id
         self.source = source
+        self.source_kind = source_kind(source)
         self.settings = settings
         # Resolve per-camera crowd thresholds, falling back to server defaults.
         ct = crowd_thresholds or {}
@@ -105,6 +117,13 @@ class CameraPipeline:
         self._connected = False
         self._fps = 0.0
         self._last_frame_at: float | None = None
+        # Capture and inference freshness are tracked separately: a camera can
+        # keep delivering frames while the model fails, or stop while the last
+        # processed frame is still on screen.
+        self._started_at: float | None = None
+        self._last_capture_at: float | None = None
+        self._last_processed_at: float | None = None
+        self._last_error: str | None = None
 
         self._thread: threading.Thread | None = None
         self._running = threading.Event()
@@ -116,6 +135,7 @@ class CameraPipeline:
         if self._thread and self._thread.is_alive():
             return
         self._running.set()
+        self._started_at = time.time()
         self._thread = threading.Thread(
             target=self._run, name=f"pipeline-{self.camera_id}", daemon=True
         )
@@ -175,10 +195,17 @@ class CameraPipeline:
 
             reconnect_delay = 1.0
             self._set_connected(True)
+            with self._lock:
+                self._last_capture_at = time.time()
 
             try:
                 self._process_frame(frame)
-            except Exception:  # noqa: BLE001 - never kill the loop
+                with self._lock:
+                    self._last_processed_at = time.time()
+                    self._last_error = None
+            except Exception as exc:  # noqa: BLE001 - never kill the loop
+                with self._lock:
+                    self._last_error = f"{type(exc).__name__}: {exc}"[:200]
                 logger.exception("Frame processing error on camera '%s'", self.camera_id)
 
             # Throttle to target FPS and update the EMA FPS estimate.
@@ -248,7 +275,21 @@ class CameraPipeline:
     def running(self) -> bool:
         return bool(self._thread and self._thread.is_alive())
 
+    def _state(self, now: float) -> str:
+        stale = self.settings.stale_after_seconds
+        if not self.running:
+            return "stopped"
+        if self._last_capture_at is None:
+            waited = now - (self._started_at or now)
+            return "source_unavailable" if waited > stale else "starting"
+        if now - self._last_capture_at > stale:
+            return "capture_lost"
+        if self._last_processed_at is None or now - self._last_processed_at > stale:
+            return "inference_failed" if self._last_error else "starting"
+        return "streaming"
+
     def snapshot_status(self) -> dict:
+        now = time.time()
         with self._lock:
             return {
                 "camera_id": self.camera_id,
@@ -257,6 +298,12 @@ class CameraPipeline:
                 "fps": self._fps,
                 "people_count": (self._latest or {}).get("people_count", 0),
                 "last_frame_at": self._last_frame_at,
+                "state": self._state(now),
+                "source_kind": self.source_kind,
+                "model": self.detector.model_name,
+                "last_capture_at": self._last_capture_at,
+                "last_processed_at": self._last_processed_at,
+                "last_error": self._last_error,
             }
 
     def latest_analytics(self) -> dict | None:

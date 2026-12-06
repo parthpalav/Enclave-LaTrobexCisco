@@ -8,10 +8,19 @@ reconfigured without touching code, per the project's coding standards.
 from __future__ import annotations
 
 from functools import lru_cache
+from pathlib import Path
 from typing import Literal
 
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+def _default_media_roots() -> list[str]:
+    here = Path(__file__).resolve()
+    roots = [here.parents[2] / "data"]  # backend/data
+    if len(here.parents) > 4:
+        roots.append(here.parents[4] / "data")  # repository data/ in a source checkout
+    return [str(r) for r in roots]
 
 
 class Settings(BaseSettings):
@@ -170,6 +179,13 @@ class Settings(BaseSettings):
     frame_height: int = Field(default=720)
     jpeg_quality: int = Field(default=80, ge=1, le=100)
     max_cameras: int = Field(default=8)
+    stale_after_seconds: float = Field(
+        default=5.0, description="Capture or inference older than this is reported as stale."
+    )
+    media_roots: list[str] = Field(
+        default_factory=lambda: _default_media_roots(),
+        description="Folders that file sources may be read from. Anything else is refused.",
+    )
     analytics_persist_interval: int = Field(
         default=25,
         description="Persist analytics to the DB every N frames (throttle writes).",
