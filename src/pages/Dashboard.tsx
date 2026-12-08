@@ -14,6 +14,7 @@ import type { ToastMessage } from '../components/Toast';
 import { QRCodePanel } from '../components/QRCodePanel';
 import { BillboardPanel } from '../components/BillboardPanel';
 import { ConnectedDevicesPanel } from '../components/ConnectedDevicesPanel';
+import { IncidentHistoryPanel } from '../components/IncidentHistoryPanel';
 import { OperatorLogin } from '../components/OperatorLogin';
 import { getOperatorToken, getPendingCommands, logout, randomId, setOperatorToken, setPendingCommands } from '../services/relay';
 import type { PendingCommand } from '../services/relay';
@@ -106,7 +107,7 @@ const OperatorConsole: React.FC<OperatorConsoleProps> = ({ token, onSignOut }) =
   const primary = active[0] || null;
   // A cleared incident stays on the strip while its all-clear is on screens, so staff can see which screens missed it.
   // Same relay deadline and relay clock as the screens. shortcut: hides at the first re-render after the deadline
-  // (crowd updates re-render every 2 s); history view is T11.
+  // (crowd updates re-render every 2 s); older incidents are in Incident history.
   const recentlyCleared = (['live', 'drill'] as IncidentMode[])
     .map((m) => incidents[m])
     .filter((i): i is Incident => allClearDeadline(i) > relayNow());
@@ -343,6 +344,7 @@ const OperatorConsole: React.FC<OperatorConsoleProps> = ({ token, onSignOut }) =
           <QRCodePanel />
           <BillboardPanel token={token} displays={managedDisplays} devices={devices} onError={(m) => addToast('error', m)} />
           <ConnectedDevicesPanel devices={devices} receipts={primary ? receipts[primary.id] || null : null} />
+          <IncidentHistoryPanel token={token} helpContact={venue?.helpContact ?? null} relayNow={relayNow} onSignOut={onSignOut} />
         </div>
       </div>
 

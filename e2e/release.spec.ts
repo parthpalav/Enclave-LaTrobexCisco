@@ -106,3 +106,29 @@ test('drill reaches drill screens only, survives a relay outage and ends on rela
   await phoneIdle(lateIdle);
   await liveUntouched();
 });
+
+test('staff reconstruct the ended drill, acknowledge it and export it', async ({ page, browserName }) => {
+  page.on('dialog', (d) => d.accept());
+  await page.goto('/');
+  await page.getByLabel('Your name').fill(`History check ${browserName}`);
+  await page.getByLabel('Operator password').fill(PASSWORD);
+  await page.getByRole('button', { name: 'Sign in' }).click();
+  await expect(page.getByText('Server Connected')).toBeVisible();
+
+  await page.getByRole('button', { name: 'Incident history' }).click();
+  const history = page.getByRole('dialog', { name: 'Incident history' });
+  await history.getByRole('button', { name: /^Open EARTHQUAKE/ }).first().click();
+  await expect(history.getByText(/Raised · Release check/).first()).toBeVisible();
+  await expect(history.getByText(/Moved to evacuate/).first()).toBeVisible();
+  await expect(history.getByText(/Cleared · Release check/).first()).toBeVisible();
+
+  const note = `checked by ${browserName}`;
+  await history.getByLabel(/Note/).fill(note);
+  await history.getByRole('button', { name: /Acknowledge/ }).click();
+  await expect(history.getByText(new RegExp(`Acknowledged by History check ${browserName}.*${note}`))).toBeVisible();
+  await expect(history.getByText('CrowdShield does not contact anyone', { exact: false })).toBeVisible();
+
+  const download = page.waitForEvent('download');
+  await history.getByRole('button', { name: 'Export (JSON)' }).click();
+  expect((await download).suggestedFilename()).toMatch(/^incident-.+\.json$/);
+});
