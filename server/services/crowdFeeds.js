@@ -20,7 +20,16 @@ function admitReading(body, cameraId) {
   if (LIVE_SOURCE_KINDS.includes(body.source_kind)) kind = 'camera';
   else if (body.source_kind === 'file') kind = 'recording';
   else return { reason: 'unknown_source_kind' };
-  return { count: body.people_count, capturedAt: body.captured_at * 1000, kind };
+  const ms = (v) => (typeof v === 'number' && Number.isFinite(v) ? v * 1000 : null);
+  return {
+    count: body.people_count,
+    capturedAt: body.captured_at * 1000,
+    processedAt: ms(body.processed_at),
+    kind,
+    fingerprint: body.source_fingerprint || null,
+    generation: body.generation || null,
+    observationKey: body.observation_key || null,
+  };
 }
 
 /** Polls CrowdVision for one configured camera. baseUrl includes the API prefix, e.g. http://localhost:8000/api/v1. */
@@ -47,7 +56,8 @@ function startCameraPoll({ baseUrl, cameraId, crowd, logger, intervalMs = 2000, 
     const reading = admitReading(body, cameraId);
     if (reading.reason) return fail(reading.reason);
     try {
-      crowd.update({ count: reading.count, capturedAt: reading.capturedAt, source: { kind: reading.kind, cameraId } });
+      const { count, capturedAt, processedAt, kind, fingerprint, generation, observationKey } = reading;
+      crowd.update({ count, capturedAt, processedAt, source: { kind, cameraId, fingerprint, generation, observationKey } });
     } catch (err) {
       return fail(`rejected: ${err.message}`);
     }

@@ -52,6 +52,7 @@ class CameraStatus(BaseModel):
     last_frame_at: float | None = None
     state: str = "starting"
     source_kind: str = "device"
+    source_fingerprint: str | None = None
     model: str | None = None
     last_capture_at: float | None = None
     last_processed_at: float | None = None

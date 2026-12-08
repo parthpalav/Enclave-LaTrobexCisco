@@ -111,7 +111,7 @@ export const AttendeeWaitingScreen: React.FC<AttendeeWaitingScreenProps> = ({
               Current Crowd Count
             </span>
             <span className="text-2xl font-black text-white font-mono">
-              {crowdCount ?? '—'}
+              {crowdCount === null ? '—' : `${crowd?.coverage === 'partial' ? '≥ ' : ''}${crowdCount}`}
             </span>
           </div>
         </div>

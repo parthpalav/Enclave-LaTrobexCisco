@@ -161,14 +161,16 @@ function createRelay({ venue, auth, store, crowd = null, logger = defaultLogger,
     if (!crowd) return res.status(404).json({ error: 'telemetry_not_enabled' });
     if (!auth.checkTelemetryKey(req.headers['x-telemetry-key'])) return res.status(401).json({ error: 'unauthorized' });
     if (crowd.authority !== 'push') return res.status(409).json({ error: `${crowd.authority}_is_authoritative` });
-    const { count, capturedAt, cameraId, sourceKind } = req.body || {};
+    const { count, capturedAt, processedAt, cameraId, sourceKind, sourceFingerprint, generation, observationKey } = req.body || {};
+    const time = (v) => (typeof v === 'string' ? Date.parse(v) : v);
     // The bridge must say what produced the count; a missing kind is never assumed to be a live camera.
     if (!['camera', 'recording'].includes(sourceKind)) return res.status(400).json({ error: 'sourceKind must be camera or recording' });
     try {
       const accepted = crowd.update({
         count,
-        capturedAt: typeof capturedAt === 'string' ? Date.parse(capturedAt) : capturedAt,
-        source: { kind: sourceKind, cameraId },
+        capturedAt: time(capturedAt),
+        processedAt: Number.isFinite(time(processedAt)) ? time(processedAt) : null,
+        source: { kind: sourceKind, cameraId, fingerprint: sourceFingerprint, generation, observationKey },
       });
       if (accepted) sockets.emitCrowd();
       res.status(accepted ? 202 : 409).json({ accepted });

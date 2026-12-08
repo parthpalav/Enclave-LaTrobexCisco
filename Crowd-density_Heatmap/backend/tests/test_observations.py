@@ -273,6 +273,7 @@ async def test_heatmap_count_and_picture_come_from_the_same_frame():
     p._started_at, p._last_capture_at, p._last_processed_at, p._last_error = now, now, now, None
     p.source_kind, p._connected, p._fps, p._last_frame_at = "device", True, 5.0, now
     p.detector = type("D", (), {"model_name": "stub"})()
+    p.source_fingerprint = "f" * 16
     p._latest = {"camera_id": "cam-obs", "timestamp": now, "people_count": 7, "max_density": 0.4,
                  "observation_key": "cam-obs:g:41"}
     p._overlay_jpeg, p._raw_jpeg = b"overlay-41", b"raw-41"
@@ -288,3 +289,12 @@ async def test_heatmap_count_and_picture_come_from_the_same_frame():
     with pytest.raises(HTTPException) as stale:
         await latest_heatmap(camera_id="cam-obs", manager=manager)
     assert stale.value.status_code == 409 and "capture_lost" in stale.value.detail
+
+
+def test_source_fingerprint_names_the_stream_not_its_password():
+    from app.services.stream_service import source_fingerprint
+
+    a = source_fingerprint("rtsp://user:old@10.0.0.5/stream1")
+    assert a == source_fingerprint(" rtsp://user:new@10.0.0.5/stream1 ")
+    assert a != source_fingerprint("rtsp://user:old@10.0.0.6/stream1")
+    assert source_fingerprint("0") != source_fingerprint("1") and len(a) == 16

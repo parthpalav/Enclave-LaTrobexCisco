@@ -12,10 +12,20 @@ export interface CrowdState {
   scope: 'venue' | 'zone';
   scopeName: string;
   status: CrowdStatus;
-  /** Only 'live' is current data from a real camera. */
-  freshness: 'live' | 'stale' | 'unavailable' | 'recording' | 'simulated';
-  source: { kind: 'camera' | 'recording' | 'simulated'; cameraId: string | null } | null;
+  /** Only 'live' is current data from the approved camera; 'unverified' is a camera the venue config has not bound. */
+  freshness: 'live' | 'unverified' | 'stale' | 'unavailable' | 'recording' | 'simulated';
+  /** 'partial': the camera sees only part of its area, so the count is a lower bound. */
+  coverage: 'full' | 'partial';
+  venueRevision: string | null;
+  source: {
+    kind: 'camera' | 'recording' | 'simulated';
+    cameraId: string | null;
+    fingerprint?: string | null;
+    generation?: string | null;
+    observationKey?: string | null;
+  } | null;
   capturedAt: string | null;
+  processedAt: string | null;
   ageSeconds: number | null;
   staleAfterSeconds: number;
   /** Why there is no current reading, e.g. engine_unreachable or camera_capture_lost. */

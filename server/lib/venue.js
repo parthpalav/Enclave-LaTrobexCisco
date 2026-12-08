@@ -30,10 +30,15 @@ function loadVenue(file) {
       problems.push(`${where}.assemblyPointId ${m.assemblyPointId} is not an assembly point id`);
     }
   }
+  const fingerprint = (venue.telemetry || {}).sourceFingerprint;
+  if (fingerprint != null && !/^[0-9a-f]{16}$/.test(fingerprint)) {
+    problems.push('telemetry.sourceFingerprint must be the 16-character source_fingerprint CrowdVision lists for the approved camera');
+  }
   const coverage = (venue.telemetry || {}).coverage;
   if (coverage && (!['venue', 'zone'].includes(coverage.scope) || (coverage.capacity != null && !(coverage.capacity > 0)))) {
     problems.push('telemetry.coverage needs scope "venue" or "zone" and, if given, a positive capacity');
   }
+  if (coverage && coverage.partial != null && typeof coverage.partial !== 'boolean') problems.push('telemetry.coverage.partial must be true or false');
   if (problems.length) throw new Error(`Invalid venue config ${file}: ${problems.join('; ')}`);
   venue.assemblyPoints = venue.assemblyPoints || [];
   venue.thresholds = { warning: 0.6, danger: 0.85, ...venue.thresholds };

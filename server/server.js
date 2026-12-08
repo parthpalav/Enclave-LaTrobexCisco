@@ -78,7 +78,7 @@ const { server, io } = createRelay({
   crowd,
   logger,
   corsOrigins,
-  staticDir: process.env.STATIC_DIR || null,
+  staticDir: process.env.STATIC_DIR ? path.resolve(process.env.STATIC_DIR) : null,
   trustProxy: process.env.TRUST_PROXY || null,
   liveEnabled,
   registry: new DisplayRegistry({

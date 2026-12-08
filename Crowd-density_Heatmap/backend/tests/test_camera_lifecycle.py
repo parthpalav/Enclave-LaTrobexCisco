@@ -106,6 +106,11 @@ def test_state_separates_capture_and_inference(settings):
         == "inference_failed"
     )
     assert _bare_pipeline(settings, _last_capture_at=now, _last_processed_at=now)._state(now) == "streaming"
+    # Frames keep arriving but inference stopped without an error: a stall, never "starting".
+    stalled = _bare_pipeline(settings, _last_capture_at=now, _last_processed_at=now - 10)
+    assert stalled._state(now) == "inference_stalled"
+    first_frame_hung = _bare_pipeline(settings, _started_at=now - 10, _last_capture_at=now)
+    assert first_frame_hung._state(now) == "inference_stalled"
 
 
 class FrozenPipeline:
