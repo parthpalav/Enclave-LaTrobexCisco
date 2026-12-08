@@ -13,6 +13,7 @@ const ready = {
   CROWDSHIELD_SECRET: 'a'.repeat(64),
   POSTGRES_PASSWORD: 'p'.repeat(20),
   MANAGED_DISPLAYS: 'lobby-1,gate-2:drill',
+  ...(({ publicKey, privateKey }) => ({ VAPID_PUBLIC_KEY: publicKey, VAPID_PRIVATE_KEY: privateKey, VAPID_SUBJECT: 'mailto:ops@example.test' }))(require('web-push').generateVAPIDKeys()),
 };
 const bound = { ...venue, telemetry: { ...venue.telemetry, sourceFingerprint: '0123456789abcdef' } };
 
@@ -37,6 +38,9 @@ test('example configs and incomplete live deployments fail with reasons', () => 
   assert.match(errors(bound, { ...ready, MANAGED_DISPLAYS: 'lobby-1:oldkey' }), /MANAGED_DISPLAYS/);
   assert.match(errors(bound, { ...ready, CROWD_CAMERA_ID: 'cam-9' }), /not the camera the venue approved/);
   assert.match(errors(bound, { ...ready, CAMERA_ADMIN_HASH: 'paste output of: docker run' }), /CAMERA_ADMIN_HASH/);
+  assert.match(errors(bound, { ...ready, VAPID_PRIVATE_KEY: '' }), /both VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY/);
+  assert.match(errors(bound, { ...ready, VAPID_SUBJECT: 'ops@example.test' }), /VAPID_SUBJECT/);
+  assert.match(checkDeployment(bound, { ...ready, VAPID_PUBLIC_KEY: '', VAPID_PRIVATE_KEY: '' }).warnings.join(), /web push is off/);
   assert.match(errors(bound, ready, { cameras: [{ camera_id: 'cam-1', source_fingerprint: 'ffffffffffffffff', state: 'streaming' }] }), /not the approved/);
   assert.match(errors(bound, ready, { cameras: [] }), /no camera cam-1/);
   // A drill deployment on the example venue is allowed, but says plainly what is not approved.

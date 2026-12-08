@@ -36,6 +36,10 @@ function checkDeployment(venue, env, { cameras = null } = {}) {
   }
   if (env.CROWDSHIELD_SECRET && env.CROWDSHIELD_SECRET.length < 32) errors.push('CROWDSHIELD_SECRET is shorter than 32 characters (use openssl rand -hex 32)');
 
+  if (!env.VAPID_PUBLIC_KEY && !env.VAPID_PRIVATE_KEY) warnings.push('web push is off (no VAPID keys): attendee phones only get alerts while the page is open');
+  else if (!env.VAPID_PUBLIC_KEY || !env.VAPID_PRIVATE_KEY) errors.push('set both VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY, or neither');
+  else if (!/^(mailto:|https:\/\/)/.test(env.VAPID_SUBJECT || '')) errors.push('VAPID_SUBJECT must be a mailto: or https:// contact for the push services');
+
   let accounts = [];
   try {
     accounts = parseAccounts(env.OPERATOR_ACCOUNTS);

@@ -11,6 +11,7 @@ const { IncidentStore } = require('./lib/incidentStore');
 const { DisplayRegistry } = require('./lib/displayRegistry');
 const { createCrowdState } = require('./lib/crowdState');
 const { startCameraPoll, startSimulation } = require('./services/crowdFeeds');
+const { createPush } = require('./lib/push');
 
 const PORT = Number(process.env.PORT) || 5001;
 const HOST = process.env.HOST || '0.0.0.0';
@@ -69,6 +70,14 @@ let authority = 'push';
 if (process.env.CROWDVISION_URL) authority = 'poll';
 else if (process.env.SIMULATE_CROWD === '1') authority = 'simulated';
 const crowd = createCrowdState({ venue, cameraId, authority });
+const push = createPush({
+  file: path.join(dataDir, `push-subscriptions-${venue.id}.json`),
+  publicKey: process.env.VAPID_PUBLIC_KEY,
+  privateKey: process.env.VAPID_PRIVATE_KEY,
+  subject: process.env.VAPID_SUBJECT,
+  logger,
+});
+if (!push) logger.warn('Web push off', 'Set VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY and VAPID_SUBJECT to let phones get alerts with the page closed.');
 const corsOrigins = process.env.CORS_ORIGINS ? process.env.CORS_ORIGINS.split(',').map((s) => s.trim()) : null;
 
 const { server, io } = createRelay({
@@ -81,6 +90,7 @@ const { server, io } = createRelay({
   staticDir: process.env.STATIC_DIR ? path.resolve(process.env.STATIC_DIR) : null,
   trustProxy: process.env.TRUST_PROXY || null,
   liveEnabled,
+  push,
   registry: new DisplayRegistry({
     file: path.join(dataDir, `displays-${venue.id}.json`),
     displays: parseManagedDisplays(process.env.MANAGED_DISPLAYS),

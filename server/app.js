@@ -8,6 +8,7 @@ const defaultLogger = require('./utils/logger');
 const { initSocketHandler } = require('./socket/socketHandler');
 const { publicVenue } = require('./lib/venue');
 const { CommandError, STAFF_ACTIONS } = require('./lib/incidentStore');
+const { validSubscription } = require('./lib/push');
 
 const LOGIN_WINDOW_MS = 60_000;
 const LOGIN_MAX_FAILURES = 5;
@@ -15,7 +16,7 @@ const LOGIN_MAX_FAILURES = 5;
 /**
  * Builds the relay without listening, so tests can start it on a random port.
  */
-function createRelay({ venue, auth, store, crowd = null, logger = defaultLogger, staticDir = null, corsOrigins = null, trustProxy = null, liveEnabled = false, registry }) {
+function createRelay({ venue, auth, store, crowd = null, logger = defaultLogger, staticDir = null, corsOrigins = null, trustProxy = null, liveEnabled = false, registry, push = null }) {
   const app = express();
   app.disable('x-powered-by');
   // Behind a reverse proxy, use the client address it forwards so login limits apply per client.
@@ -223,6 +224,37 @@ function createRelay({ venue, auth, store, crowd = null, logger = defaultLogger,
     }
   });
 
+  // Web push: attendee phones opt in from /display and get alerts with the page closed. Anonymous, like the page.
+  relay.get('/push/key', (req, res) => (push ? res.json({ publicKey: push.publicKey }) : res.status(404).json({ error: 'push_not_configured' })));
+
+  relay.post('/push/subscriptions', (req, res) => {
+    if (!push) return res.status(404).json({ error: 'push_not_configured' });
+    const sub = validSubscription(req.body);
+    if (!sub) return res.status(400).json({ error: 'invalid_subscription' });
+    try {
+      if (!push.subscribe(sub)) return res.status(503).json({ error: 'push_full' });
+    } catch (err) {
+      logger.alert('Push subscription not saved', err.message);
+      return res.status(500).json({ error: 'storage_failed' });
+    }
+    res.status(201).json({ ok: true, audience: sub.audience });
+  });
+
+  // Same answer whether or not the endpoint was known; the endpoint itself is the phone's secret.
+  // POST, not DELETE, so a cross-origin page needs no extra CORS method.
+  relay.post('/push/unsubscribe', (req, res) => {
+    if (!push) return res.status(404).json({ error: 'push_not_configured' });
+    const endpoint = (req.body || {}).endpoint;
+    if (typeof endpoint !== 'string') return res.status(400).json({ error: 'invalid_request' });
+    try {
+      push.unsubscribe(endpoint);
+    } catch (err) {
+      logger.alert('Push unsubscribe not saved', err.message);
+      return res.status(500).json({ error: 'storage_failed' });
+    }
+    res.json({ ok: true });
+  });
+
   // Camera bridges or edge nodes can push counts here instead of being polled.
   // Only one feed is authoritative; with CROWDVISION_URL set the relay polls and push is refused.
   relay.post('/telemetry', (req, res) => {
@@ -262,6 +294,7 @@ function createRelay({ venue, auth, store, crowd = null, logger = defaultLogger,
       liveIncident: snap.live ? snap.live.state : 'none',
       drillIncident: snap.drill ? snap.drill.state : 'none',
       crowd: crowd ? crowd.current().freshness : 'not_configured',
+      push: push ? { configured: true, subscribers: push.counts() } : { configured: false },
     });
   });
 
@@ -280,7 +313,7 @@ function createRelay({ venue, auth, store, crowd = null, logger = defaultLogger,
     cors: corsOrigins ? { origin: corsOrigins.includes('*') ? true : corsOrigins } : undefined,
     transports: ['websocket', 'polling'],
   });
-  sockets = initSocketHandler(io, { auth, store, venue, logger, crowd, liveEnabled, registry });
+  sockets = initSocketHandler(io, { auth, store, venue, logger, crowd, liveEnabled, registry, push });
 
   // Re-send crowd state on a timer so screens notice when a feed goes stale.
   if (crowd) {

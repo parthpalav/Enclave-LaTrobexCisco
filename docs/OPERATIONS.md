@@ -10,7 +10,8 @@ For whoever runs a CrowdShield drill or pilot. Commands assume the Docker stack 
 | Attendee phone page (`/display`) | Yes | Only reaches phones that already have the page open |
 | Enrolled billboards (one-time enrollment link from the dashboard) | Yes | The only screens with an expected count (`MANAGED_DISPLAYS`, `:drill` for the drill roster). The roster is fixed at raise; offline screens show as missing. Receipts say the app drew it and whether the page was in view; no person acknowledges anything |
 | Spoken announcement in the dashboard | Yes | Plays on the operator machine only |
-| SMS, phone calls, push notifications | **No** | The Make Call and Send SMS buttons are disabled placeholders |
+| Web push to attendee phones | Yes, opt-in | Reaches phones with the page closed once the attendee taps *Alert me even when this page is closed* on `/display`. Needs `VAPID_*` keys. iPhone and iPad: only from the page added to the Home Screen (iOS 16.4+). Delivery goes through Google, Apple and Mozilla push services; "accepted" means the push service took it, not that the phone showed it |
+| SMS, phone calls | **No** | The Make Call and Send SMS buttons are disabled placeholders |
 | Venue PA, sirens, building fire panels | **No** | No integration. Use the venue's own systems in parallel |
 | Flood detection, SEISMOS earthquake sensing | **No** | SEISMOS is a simulator and only starts drills |
 | Crowd counts, cross-camera merge, forecasts | Evaluation only | Not calibrated against ground truth. Never the sole trigger for an alert |
@@ -110,6 +111,13 @@ Measured 2026-12-08 on a laptop SSD with a scratch deployment: a backup taken wh
 - **Headless nodes**: they use `CAMERA_TOKENS`. A rotation or revocation saved in the token file always beats the seed after a restart.
 - **Capture owner**: CrowdVision opens every physical camera. In Compose the control room has `PULL_CAMERAS=0`, so it refuses to open a device or stream itself and only takes frames pushed by enrolled nodes. Its views are evaluation views: the counts on `/control-room` are not the ones the relay uses. When it does pull (local development), it applies the same `ALLOWED_STREAM_HOSTS`. Its stream shows NO SIGNAL when frames stop and a DETECTION STALLED banner when frames arrive but nothing is counted; `/api/analytics` reports the same `state` per camera.
 - **Network cameras**: their host must be in `ALLOWED_STREAM_HOSTS`. Passwords in stream URLs are kept out of logs and API responses.
+
+## 5a. Web push
+
+- **Turn it on**: `cd server && npx web-push generate-vapid-keys`, then set `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY` and `VAPID_SUBJECT` (a `mailto:` or `https://` contact) in `deploy/.env`. The relay refuses to start on a bad key; the deployment report flags a missing half. Keep the keys: new keys make every phone opt in again.
+- **What a phone gets**: each raise, phase change and all-clear of its channel (`/display` → live, `/display?audience=drill` → drills), with the incident's approved title, headline and assembly area, marked DRILL for drills. A later step replaces the earlier notification. Tapping it opens `/display`. Pushes still queued after 15 minutes are dropped.
+- **Delivery**: after each step the console receives `push-result` (sent, accepted by the push service, expired, failed) and the relay logs it. `/relay/health` → `push` shows how many phones opted in per channel. Expired phones (404/410 from the push service) are removed.
+- **Data**: `push-subscriptions-<venue>.json` (0600, in the relay volume and its backups) holds each phone's push address and keys, its channel and opt-in time; nothing else. Turning it off on the phone removes it. Only Google, Apple, Mozilla and Microsoft push hosts are accepted, so a subscription can not make the relay call anything else.
 
 ## 6. Credential rotation
 

@@ -2,6 +2,7 @@ import React from 'react';
 import { ShieldCheck, Radio } from 'lucide-react';
 import type { CrowdState, CrowdStatus } from '../hooks/useSocket';
 import { describeCrowd } from '../utils/crowd';
+import { PushOptIn } from './PushOptIn';
 
 interface AttendeeWaitingScreenProps {
   isConnected: boolean;
@@ -89,6 +90,7 @@ export const AttendeeWaitingScreen: React.FC<AttendeeWaitingScreenProps> = ({
             Drill channel: this screen only shows practice alerts
           </p>
         )}
+        <PushOptIn audience={isDrillAudience ? 'drill' : 'live'} />
       </main>
 
       {/* Bottom Telemetry Cards */}
