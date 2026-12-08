@@ -8,7 +8,7 @@ For whoever runs a CrowdShield drill or pilot. Commands assume the Docker stack 
 | --- | --- | --- |
 | Operator dashboard | Yes | Raise, phase change, clear, receipts, device roster |
 | Attendee phone page (`/display`) | Yes | Only reaches phones that already have the page open |
-| Enrolled billboards (`/billboard?device=&key=`) | Yes | The only screens with an expected count (`MANAGED_DISPLAYS`) |
+| Enrolled billboards (one-time enrollment link from the dashboard) | Yes | The only screens with an expected count (`MANAGED_DISPLAYS`, `:drill` for the drill roster). The roster is fixed at raise; offline screens show as missing. Receipts say the app drew it and whether the page was in view; no person acknowledges anything |
 | Spoken announcement in the dashboard | Yes | Plays on the operator machine only |
 | SMS, phone calls, push notifications | **No** | The Make Call and Send SMS buttons are disabled placeholders |
 | Venue PA, sirens, building fire panels | **No** | No integration. Use the venue's own systems in parallel |
@@ -23,7 +23,7 @@ CrowdShield adds a channel. It never replaces the venue's emergency plan, warden
    - `OPERATOR_ACCOUNTS`: one named login per operator.
    - `CROWDSHIELD_SECRET`: from `openssl rand -hex 32`.
    - A checked venue file, mounted at `/app/config/venue.json`.
-   - `MANAGED_DISPLAYS` for every billboard.
+   - `MANAGED_DISPLAYS` listing every billboard id, then enroll each from the dashboard (Digital Billboard → Enroll, open the link on that screen within 10 minutes).
    - `ALLOWED_STREAM_HOSTS` for network cameras.
 2. Start: `dc up -d --build`.
 3. Leave `LIVE_ALERTS=disabled` until a drill has passed (section 7). With `enabled`, the relay refuses to start if the venue file fails the live-readiness check, and the log lists every problem.
@@ -44,19 +44,34 @@ The relay health check returns 503 when the data volume cannot take a synced wri
 
 ## 4. Backup and restore
 
-- **Relay**: incident state, audit log and sign-outs, in the `relay-data` volume.
-  - Back up: `dc exec relay node scripts/backup.js /data /data/backups`
-  - Copy out: `docker cp "$(dc ps -q relay)":/data/backups ./relay-backups`
-  - Each backup folder has a `manifest.json` with SHA-256 hashes.
+- **Relay**: incident state, audit log, sign-outs and enrolled-screen sessions, in the `relay-data` volume.
+  - Back up: `dc exec relay node scripts/backup.js /data /backups --keep 14`
+  - Copy off the host: `docker cp "$(dc ps -q relay)":/backups ./relay-backups`, then move that folder to other storage. The `relay-backups` volume is on the same disk as the data, and the script warns about this.
+  - Safe while the relay runs. The script keeps a copy only if no command landed while it read, and it tries 5 times. If commands keep landing, it writes nothing and exits 1, so run it again.
+  - Each backup is `crowdshield-<time>/` with mode 700, files 600, and a `manifest.json` (format 1, venue, revision, SHA-256, size, mode). It appears only once it is complete. `--keep N` deletes all but the newest N.
   - Run it before and after every drill, and daily during a pilot.
 - **CrowdVision**: `dc exec postgres pg_dump -U crowdvision crowdvision > crowdvision-$(date +%F).sql`
 - **Control room**: camera tokens and calibrations live in the `control-room-data` volume. `docker cp` `/data` out of the container.
 
 To restore the relay:
 
-1. `dc stop relay`
-2. Copy the backup's files into the volume. A temporary container works: `docker run --rm -v crowdshield_relay-data:/data -v "$PWD/relay-backups/<folder>":/b alpine sh -c 'cp /b/*.json /b/*.jsonl /data/'`
-3. `dc start relay`, then run the section 3 checks. Receipt counts start empty; they are not persisted.
+1. `dc stop relay`. A relay that crashed instead of stopping leaves its lock, so wait 15 seconds for the lock to go stale.
+2. If the backup is only off the host, copy it back first: `docker run --rm -v crowdshield_relay-backups:/backups -v "$PWD/relay-backups":/b alpine cp -a /b/. /backups/`
+3. `dc run --rm --no-deps relay node scripts/restore.js /backups/<folder> /data --venue <venue-id>`
+4. `dc start relay`, then run the section 3 checks. Receipt counts start empty; they are not persisted.
+
+Restore checks the whole backup before it changes anything. It refuses in these cases:
+- a relay still holds `/data`
+- the manifest is missing or of an unknown format
+- a file is missing, extra, or does not match its checksum
+- the backup is for another venue
+- the backup is older than the state in `/data`. Add `--allow-older` only when you mean to go back; commands issued after the backup are lost, and their retries apply again.
+
+The files it replaces go to `/data/pre-restore-<time>/`.
+
+Only one relay can use a data folder. The relay takes `relay.lock` at start and refreshes it every 5 seconds. A second relay on the same folder exits with "Another relay is using…".
+
+Measured 2026-12-08 on a laptop SSD with a scratch deployment: a backup taken while drill commands were landing restored into a new, empty data folder. The restore itself took 48 ms. A healthy relay was serving the restored incident 135 ms after the restore began. No revisions were lost against the source at the moment it stopped. The data you can lose is everything after the last backup, so take backups before and after drills. The recovery time is dominated by `dc stop` and `dc start`, and by the 15 s lock wait after a crash.
 
 ## 5. Cameras
 
@@ -75,7 +90,7 @@ To restore the relay:
 | `CROWDSHIELD_SECRET` | New value, then `dc up -d relay` | Every operator session ends; everyone signs in again |
 | `TELEMETRY_KEY` | New value, then restart the relay and every pusher | Old key gets 401 |
 | `CAMERA_ADMIN_HASH` | `caddy hash-password`, then `dc up -d caddy` | Proxy login for `/api` and `/control-room` changes |
-| Billboard keys | Edit `MANAGED_DISPLAYS`, restart the relay, reopen each billboard URL | A wrong key is refused at connect |
+| Billboard sessions | Dashboard → Digital Billboard → Re-enroll (new link) or Revoke | The old session is dropped at once; the screen shows "no longer enrolled" and keeps showing alerts on its channel as an uncounted screen |
 | `POSTGRES_PASSWORD` | `ALTER USER` in Postgres first, then `.env`, then `dc up -d crowdvision` | |
 
 Rotate everything after a pilot, and right away if a laptop or phone with a session is lost.

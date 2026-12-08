@@ -7,6 +7,7 @@ const { createRelay } = require('../app');
 const { createAuth } = require('../lib/auth');
 const { loadVenue } = require('../lib/venue');
 const { IncidentStore } = require('../lib/incidentStore');
+const { DisplayRegistry } = require('../lib/displayRegistry');
 
 const silent = { info() {}, warn() {}, success() {}, alert() {}, metrics() {} };
 const venue = { ...loadVenue(path.join(__dirname, '..', 'config', 'venue.json')), isExample: false };
@@ -16,7 +17,8 @@ async function startRelay({ dir = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-'
   const v = venueOverride || venue;
   const store = new IncidentStore({ dir, venueId: v.id });
   const relayAuth = authOverride || auth;
-  const relay = createRelay({ venue: v, auth: relayAuth, store, crowd, logger: silent, liveEnabled, managedDisplays });
+  const registry = new DisplayRegistry({ file: path.join(dir, `displays-${v.id}.json`), displays: managedDisplays });
+  const relay = createRelay({ venue: v, auth: relayAuth, store, crowd, logger: silent, liveEnabled, registry });
   await new Promise((resolve) => relay.server.listen(0, '127.0.0.1', resolve));
   const url = `http://127.0.0.1:${relay.server.address().port}`;
   const sockets = [];
@@ -39,12 +41,27 @@ async function startRelay({ dir = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-'
     await new Promise((resolve) => relay.server.close(resolve));
   };
 
-  return { url, dir, store, relay, client, operator, close };
+  // Enrolls a rostered screen the way the dashboard and billboard do, and returns its socket auth.
+  const enrollDisplay = async (deviceId) => {
+    const token = auth.login('pw', 'Tester', v.id);
+    const post = (route, body, headers = {}) =>
+      fetch(`${url}/relay${route}`, { method: 'POST', headers: { 'Content-Type': 'application/json', ...headers }, body: JSON.stringify(body) });
+    const { code } = await (await post(`/displays/${deviceId}/enrollment`, {}, { Authorization: `Bearer ${token}` })).json();
+    const enrolled = await (await post('/displays/enroll', { code })).json();
+    return { clientType: 'billboard', audience: enrolled.audience, deviceId, deviceSession: enrolled.session };
+  };
+
+  return { url, dir, store, registry, relay, client, operator, enrollDisplay, close };
 }
 
-// Commands with a request id carry the time the client first issued them, as the dashboard does.
-const emitAck = (socket, event, data) =>
-  new Promise((resolve) => socket.emit(event, data?.requestId && !('issuedAt' in data) ? { issuedAt: Date.now(), ...data } : data, resolve));
+const COMMANDS = ['incident:raise', 'incident:clear', 'incident:phase'];
+// Commands go out in the versioned envelope the dashboard uses: v, a request id and the time first issued.
+const emitAck = (socket, event, data = {}) =>
+  new Promise((resolve) =>
+    socket.emit(event, COMMANDS.includes(event) ? { v: 1, requestId: require('crypto').randomUUID(), issuedAt: Date.now(), ...data } : data, resolve),
+  );
+// Sends exactly what it is given, for tests of malformed or old-client commands.
+const emitRaw = (socket, event, data) => new Promise((resolve) => socket.emit(event, data, resolve));
 
 async function waitFor(fn, timeout = 2000) {
   const start = Date.now();
@@ -58,4 +75,4 @@ async function waitFor(fn, timeout = 2000) {
 
 const received = (socket, event) => socket.inbox.filter((m) => m.event === event).map((m) => m.payload);
 
-module.exports = { startRelay, emitAck, waitFor, received, auth, venue };
+module.exports = { startRelay, emitAck, emitRaw, waitFor, received, auth, venue };

@@ -7,6 +7,7 @@ const { parseManagedDisplays } = require('./socket/socketHandler');
 const { createAuth, parseAccounts } = require('./lib/auth');
 const { loadVenue, liveReadiness } = require('./lib/venue');
 const { IncidentStore } = require('./lib/incidentStore');
+const { DisplayRegistry } = require('./lib/displayRegistry');
 const { createCrowdState } = require('./lib/crowdState');
 const { startCameraPoll, startSimulation } = require('./services/crowdFeeds');
 
@@ -41,6 +42,13 @@ if (!process.env.CROWDSHIELD_SECRET) {
 
 const dataDir = process.env.DATA_DIR || path.join(__dirname, 'data');
 require('fs').mkdirSync(dataDir, { recursive: true });
+// One relay per data folder: a second one (or a restore) would write over the first.
+try {
+  require('./lib/dataLock').holdDataLock(dataDir);
+} catch (err) {
+  console.error(err.message);
+  process.exit(1);
+}
 const auth = createAuth({
   secret: process.env.CROWDSHIELD_SECRET || crypto.randomBytes(32).toString('hex'),
   revocationFile: path.join(dataDir, `revoked-sessions-${venue.id}.json`),
@@ -66,7 +74,10 @@ const { server, io } = createRelay({
   staticDir: process.env.STATIC_DIR || null,
   trustProxy: process.env.TRUST_PROXY || null,
   liveEnabled,
-  managedDisplays: parseManagedDisplays(process.env.MANAGED_DISPLAYS),
+  registry: new DisplayRegistry({
+    file: path.join(dataDir, `displays-${venue.id}.json`),
+    displays: parseManagedDisplays(process.env.MANAGED_DISPLAYS),
+  }),
 });
 
 server.listen(PORT, HOST, () => {

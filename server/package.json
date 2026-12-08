@@ -8,6 +8,7 @@
     "dev": "nodemon server.js",
     "test": "node --test test/*.test.js",
     "backup": "node scripts/backup.js",
+    "restore": "node scripts/restore.js",
     "loadtest": "node scripts/loadtest.js"
   },
   "keywords": [

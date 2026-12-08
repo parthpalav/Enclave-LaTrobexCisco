@@ -6,6 +6,10 @@ const MODES = ['live', 'drill'];
 // Every accepted command is remembered for a day, so a delayed retry can never act twice.
 const REQUEST_TTL_MS = 24 * 60 * 60 * 1000;
 const MAX_REMEMBERED_REQUESTS = 5000;
+// A new request id is accepted only if issuedAt (relay clock, as the client reckons it) is within this
+// window of now. Anything a client could still be retrying after the relay forgot its id is far older,
+// so a forgotten id can never act a second time. Clients set issuedAt from the relay's clock (session.serverTime).
+const ACCEPT_WINDOW_MS = 5 * 60 * 1000;
 
 class CommandError extends Error {
   constructor(code, incident = null) {
@@ -149,12 +153,19 @@ class IncidentStore {
 
   _flushOutbox() {
     if (!this.state.outbox.length) return;
+    let fd;
     try {
       const lines = this.state.outbox.map((e) => `${JSON.stringify(e)}\n`).join('');
-      fs.appendFileSync(this.auditFile, this._auditEndsCleanly() ? lines : `\n${lines}`);
+      const text = this._auditEndsCleanly() ? lines : `\n${lines}`;
+      // Synced before the outbox is emptied, so a power cut can never lose an entry from both places.
+      fd = fs.openSync(this.auditFile, 'a');
+      fs.writeSync(fd, text);
+      fs.fsyncSync(fd);
     } catch (err) {
       this.auditError = err.message; // kept in the outbox and retried on the next commit or restart
       return;
+    } finally {
+      if (fd !== undefined) fs.closeSync(fd);
     }
     this.auditError = null;
     this.state.outbox = [];
@@ -179,7 +190,9 @@ class IncidentStore {
 
   /**
    * The committed outcome of an earlier attempt with this request id, whatever has happened since.
-   * An id we no longer remember is refused rather than treated as new, so it can never act twice.
+   * It is the original answer (changed as it was then), marked replayed, so a retry after a lost
+   * acknowledgement confirms the action instead of reporting "nothing changed".
+   * An unknown id is accepted only inside the window, so an id we have forgotten can never act twice.
    */
   _repeat(requestId, fingerprint, issuedAt) {
     if (!requestId) return null;
@@ -187,20 +200,24 @@ class IncidentStore {
     if (!prior) {
       if (!Number.isFinite(issuedAt)) throw new CommandError('invalid_request');
       const nowMs = this.now().getTime();
-      if (issuedAt < nowMs - REQUEST_TTL_MS || issuedAt <= this.state.prunedThrough) throw new CommandError('request_expired');
+      if (issuedAt > nowMs + ACCEPT_WINDOW_MS) throw new CommandError('clock_skew');
+      if (issuedAt < nowMs - ACCEPT_WINDOW_MS || issuedAt <= this.state.prunedThrough) throw new CommandError('request_expired');
       return null;
     }
     if (prior.fingerprint !== fingerprint) throw new CommandError('request_id_reused');
     const now = this.findById(prior.incident.id);
-    return { incident: prior.incident, changed: false, superseded: !now || now.revision !== prior.incident.revision };
+    const superseded = !now || now.revision !== prior.incident.revision;
+    return { incident: prior.incident, changed: prior.changed !== false, replayed: true, ...(superseded ? { superseded: true } : {}) };
   }
 
   /**
    * Raises an incident. Raising a different hazard while one is active in the
    * same mode needs replaces=<active id>, so a delayed retry or a second
    * operator can never silently replace a newer alert.
+   * phaseMessages holds the frozen wording per phase (see venue.buildPhaseMessages);
+   * expectedDevices is the enrolled-screen roster this incident is measured against.
    */
-  raise({ hazard, mode, source, actor, message, requestId = null, issuedAt, replaces = null }) {
+  raise({ hazard, mode, source, actor, phaseMessages, expectedDevices = [], requestId = null, issuedAt, replaces = null }) {
     if (!MODES.includes(mode)) throw new Error(`unknown mode ${mode}`);
     const fingerprint = `raise:${actor}:${mode}:${hazard}:${replaces || ''}`;
     const repeat = this._repeat(requestId, fingerprint, issuedAt);
@@ -226,8 +243,10 @@ class IncidentStore {
         clearedBy: null,
         clearedAt: null,
         supersedes: isActive ? active.id : null,
-        phase: hazard === 'EARTHQUAKE' ? 'shelter' : 'evacuate',
-        message,
+        phase: phaseMessages.shelter ? 'shelter' : 'evacuate',
+        message: phaseMessages.shelter || phaseMessages.evacuate,
+        phaseMessages,
+        expectedDevices,
       };
       return { incident: created, requestId, fingerprint, audit: { action: 'raise', mode, hazard, source, actor, supersedes: created.supersedes } };
     });
@@ -249,8 +268,12 @@ class IncidentStore {
     if (!incident) throw new CommandError('not_found');
     if (incident.state === 'cleared') return this._noop(incident, requestId, fingerprint);
 
+    const nowMs = this.now().getTime();
+    const showFor = incident.phaseMessages?.allClear?.showForSeconds;
     const cleared = this._commit((next) => ({
-      incident: { ...incident, state: 'cleared', revision: ++next.revision, clearedBy: actor, clearedAt: this.now().toISOString() },
+      // An incident saved before all-clear wording existed keeps its last message; screens then show their idle view.
+      // allClearUntil is the relay's deadline for the all-clear; screens count down to it on the relay's clock.
+      incident: { ...incident, state: 'cleared', message: incident.phaseMessages?.allClear || incident.message, revision: ++next.revision, clearedBy: actor, clearedAt: new Date(nowMs).toISOString(), allClearUntil: showFor ? new Date(nowMs + showFor * 1000).toISOString() : null },
       requestId,
       fingerprint,
       audit: { action: 'clear', mode: incident.mode, actor },
@@ -269,9 +292,12 @@ class IncidentStore {
     if (incident.state !== 'active') throw new CommandError('incident_cleared', incident);
     if (incident.phase === phase) return this._noop(incident, requestId, fingerprint);
     if (incident.phase !== 'shelter' || phase !== 'evacuate') throw new CommandError('invalid_phase', incident);
+    // Never guess the next instruction: an incident saved without it must be ended and raised again.
+    const message = incident.phaseMessages?.[phase];
+    if (!message) throw new CommandError('phase_message_missing', incident);
 
     const updated = this._commit((next) => ({
-      incident: { ...incident, phase, revision: ++next.revision, phaseChangedBy: actor, phaseChangedAt: this.now().toISOString() },
+      incident: { ...incident, phase, message, revision: ++next.revision, phaseChangedBy: actor, phaseChangedAt: this.now().toISOString() },
       requestId,
       fingerprint,
       audit: { action: 'phase', mode: incident.mode, phase, actor },
@@ -305,4 +331,4 @@ class IncidentStore {
   }
 }
 
-module.exports = { IncidentStore, CommandError, MODES };
+module.exports = { IncidentStore, CommandError, MODES, ACCEPT_WINDOW_MS };

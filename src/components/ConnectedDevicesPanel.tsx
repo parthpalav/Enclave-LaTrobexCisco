@@ -34,15 +34,15 @@ export const ConnectedDevicesPanel: React.FC<ConnectedDevicesPanelProps> = ({ de
         <div className="mt-3 rounded-xl border border-slate-700 bg-slate-950/60 px-3 py-2 text-xs text-slate-300">
           <p className="font-semibold text-slate-200">Current alert delivery</p>
           <p>
-            Received on {receipts.received} · drawn on {receipts.rendered} screens
+            Open browsers: received {receipts.received} · drawn {receipts.rendered} · in view {receipts.visible}
           </p>
           {receipts.managed && (
             <p className={receipts.managed.missing.length ? 'text-amber-300' : 'text-emerald-300'}>
-              Enrolled screens {receipts.managed.rendered}/{receipts.managed.expected}
+              Enrolled screens {receipts.managed.rendered}/{receipts.managed.expected} · in view {receipts.managed.visible}
               {receipts.managed.missing.length > 0 && ` · missing ${receipts.managed.missing.join(', ')}`}
             </p>
           )}
-          <p className="text-[10px] text-slate-500">"Drawn" means the screen displayed it, not that someone read it.</p>
+          <p className="text-[10px] text-slate-500">"Drawn" and "in view" come from the screen. Neither means a person read it; no acknowledgement is collected.</p>
         </div>
       )}
 

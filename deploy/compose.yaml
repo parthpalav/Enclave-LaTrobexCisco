@@ -33,6 +33,8 @@ services:
       CROWD_CAMERA_ID: ${CROWD_CAMERA_ID:-cam-1}
     volumes:
       - relay-data:/data
+      # Backups go here, not into /data; still copy them off this host.
+      - relay-backups:/backups
       # Optional: your own venue file
       # - ./venue.json:/app/config/venue.json:ro
 
@@ -90,5 +92,6 @@ services:
 volumes:
   caddy-data:
   relay-data:
+  relay-backups:
   pgdata:
   control-room-data:

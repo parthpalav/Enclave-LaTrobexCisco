@@ -14,7 +14,7 @@ const LOGIN_MAX_FAILURES = 5;
 /**
  * Builds the relay without listening, so tests can start it on a random port.
  */
-function createRelay({ venue, auth, store, crowd = null, logger = defaultLogger, staticDir = null, corsOrigins = null, trustProxy = null, liveEnabled = false, managedDisplays = [] }) {
+function createRelay({ venue, auth, store, crowd = null, logger = defaultLogger, staticDir = null, corsOrigins = null, trustProxy = null, liveEnabled = false, registry }) {
   const app = express();
   app.disable('x-powered-by');
   // Behind a reverse proxy, use the client address it forwards so login limits apply per client.
@@ -95,6 +95,49 @@ function createRelay({ venue, auth, store, crowd = null, logger = defaultLogger,
 
   relay.get('/venue', (req, res) => res.json(publicVenue(venue, { liveEnabled })));
 
+  // Enrolling a screen: an operator makes a one-time code (10 minutes), the screen swaps it for its own session.
+  relay.post('/displays/:id/enrollment', requireOperator, (req, res) => {
+    const created = registry.createEnrollment(req.params.id, req.operator.name);
+    if (!created) return res.status(404).json({ error: 'unknown_display' });
+    logger.info('Display enrollment code created', `${req.params.id} by ${req.operator.name}`);
+    res.json({ deviceId: req.params.id, ...created });
+  });
+
+  relay.post('/displays/enroll', (req, res) => {
+    const ip = req.ip;
+    if (recentFailures(ip).length >= LOGIN_MAX_FAILURES) return res.status(429).json({ error: 'too_many_attempts' });
+    let enrolled;
+    try {
+      enrolled = registry.enroll((req.body || {}).code);
+    } catch (err) {
+      logger.alert('Display enrollment not saved', err.message);
+      return res.status(500).json({ error: 'enrollment_not_saved' });
+    }
+    if (!enrolled) {
+      recordFailure(ip);
+      return res.status(401).json({ error: 'invalid_or_expired_code' });
+    }
+    sockets.disconnectDevice(enrolled.deviceId); // the screen it replaces, if any, loses its session now
+    sockets.emitDisplays();
+    logger.info('Display enrolled', `${enrolled.deviceId} (${enrolled.audience})`);
+    res.json(enrolled);
+  });
+
+  relay.post('/displays/:id/revoke', requireOperator, (req, res) => {
+    let revoked;
+    try {
+      revoked = registry.revoke(req.params.id);
+    } catch (err) {
+      logger.alert('Display revocation not saved', err.message);
+      return res.status(500).json({ error: 'revocation_not_saved' });
+    }
+    if (!revoked) return res.status(404).json({ error: 'unknown_display' });
+    sockets.disconnectDevice(req.params.id);
+    sockets.emitDisplays();
+    logger.warn('Display revoked', `${req.params.id} by ${req.operator.name}`);
+    res.json({ ok: true });
+  });
+
   relay.get('/incidents', requireOperator, (req, res) => {
     res.json({ current: store.snapshot(), audit: store.recentAudit(100) });
   });
@@ -154,7 +197,7 @@ function createRelay({ venue, auth, store, crowd = null, logger = defaultLogger,
     cors: corsOrigins ? { origin: corsOrigins.includes('*') ? true : corsOrigins } : undefined,
     transports: ['websocket', 'polling'],
   });
-  sockets = initSocketHandler(io, { auth, store, venue, logger, crowd, liveEnabled, managedDisplays });
+  sockets = initSocketHandler(io, { auth, store, venue, logger, crowd, liveEnabled, registry });
 
   // Re-send crowd state on a timer so screens notice when a feed goes stale.
   if (crowd) {

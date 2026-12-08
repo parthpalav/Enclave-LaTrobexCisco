@@ -11,7 +11,14 @@ function loadVenue(file) {
   const problems = [];
   if (!venue.id || !venue.name) problems.push('id and name are required');
   if (!(venue.capacity > 0)) problems.push('capacity must be a positive number');
-  if (!venue.messages || !venue.messages.GENERAL) problems.push('messages.GENERAL is required as the fallback');
+  const messages = venue.messages || {};
+  if (!messages.GENERAL) problems.push('messages.GENERAL is required as the fallback');
+  // Earthquakes start with "drop, cover, hold on"; the words for moving people out must be approved up front.
+  if (!hasText(messages.EARTHQUAKE?.evacuate, ['headline', 'body', 'speech'])) {
+    problems.push('messages.EARTHQUAKE.evacuate needs headline, body and speech (what to do once the shaking stops)');
+  }
+  if (!hasText(messages.ALL_CLEAR, ['title', 'headline', 'body', 'speech'])) problems.push('messages.ALL_CLEAR needs title, headline, body and speech');
+  if (venue.allClearSeconds != null && !(venue.allClearSeconds > 0)) problems.push('allClearSeconds must be a positive number');
   for (const point of venue.assemblyPoints || []) {
     if (typeof point.latitude !== 'number' || typeof point.longitude !== 'number') {
       problems.push(`assembly point ${point.id || point.name} needs numeric latitude and longitude`);
@@ -25,8 +32,11 @@ function loadVenue(file) {
   venue.assemblyPoints = venue.assemblyPoints || [];
   venue.thresholds = { warning: 0.6, danger: 0.85, ...venue.thresholds };
   venue.telemetry = { staleAfterSeconds: 10, ...venue.telemetry };
+  venue.allClearSeconds = venue.allClearSeconds || 300;
   return venue;
 }
+
+const hasText = (m, keys) => Boolean(m) && keys.every((k) => typeof m[k] === 'string' && m[k].trim());
 
 /**
  * Reasons this venue may not issue live alerts. Live alerts need a real,
@@ -60,16 +70,23 @@ function liveReadiness(venue) {
   return problems;
 }
 
-/** One canonical message per incident, used by every screen and by speech. */
-function buildMessage(venue, hazard) {
-  const text = venue.messages[hazard] || venue.messages.GENERAL;
-  return {
-    ...text,
+/**
+ * The wording for every phase of one incident, frozen at raise. The relay swaps
+ * incident.message to the matching entry on each phase change and on clear, so
+ * phones, billboards and speech always read the same server-chosen text.
+ * A hazard with shelter wording starts in shelter; the rest start in evacuate.
+ */
+function buildPhaseMessages(venue, hazard) {
+  const { evacuate, ...text } = venue.messages[hazard] || venue.messages.GENERAL;
+  const common = {
     venueName: venue.name,
     venueRevision: venue.revision,
     assemblyPoint: venue.assemblyPoints[0] || null,
     helpContact: venue.helpContact || null,
   };
+  const allClear = { ...venue.messages.ALL_CLEAR, ...common, showForSeconds: venue.allClearSeconds };
+  if (!evacuate) return { evacuate: { ...text, ...common }, allClear };
+  return { shelter: { ...text, ...common }, evacuate: { ...text, ...evacuate, ...common }, allClear };
 }
 
 /** Public subset safe to send to any display. */
@@ -78,4 +95,4 @@ function publicVenue(venue, { liveEnabled = false } = {}) {
   return { id, name, isExample: Boolean(isExample), liveEnabled, capacity, assemblyPoints, helpContact: helpContact || null };
 }
 
-module.exports = { HAZARDS, loadVenue, liveReadiness, buildMessage, publicVenue };
+module.exports = { HAZARDS, loadVenue, liveReadiness, buildPhaseMessages, publicVenue };

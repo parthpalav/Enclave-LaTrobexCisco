@@ -3,6 +3,7 @@
   "name": "La Trobe University Agora",
   "isExample": true,
   "capacity": 400,
+  "allClearSeconds": 300,
   "thresholds": { "warning": 0.6, "danger": 0.85 },
   "telemetry": {
     "cameraId": "cam-1",
@@ -33,7 +34,13 @@
       "headline": "Drop, cover and hold on",
       "body": "Stay where you are until the shaking stops. Keep away from glass and anything that could fall.",
       "detail": "When the shaking stops, follow staff directions to the assembly area.",
-      "speech": "Earthquake warning. Drop, cover and hold on. Stay where you are until the shaking stops, then follow staff directions."
+      "speech": "Earthquake warning. Drop, cover and hold on. Stay where you are until the shaking stops, then follow staff directions.",
+      "evacuate": {
+        "headline": "The shaking has stopped. Leave calmly",
+        "body": "Walk to the assembly area. Do not use lifts. Watch for fallen objects and broken glass.",
+        "detail": "Help others if you can do so safely. Wait at the assembly area for staff.",
+        "speech": "The shaking has stopped. Walk calmly to the assembly area. Do not use the lifts."
+      }
     },
     "FIRE": {
       "title": "Fire evacuation",
@@ -48,6 +55,13 @@
       "body": "Stay calm and listen for further announcements.",
       "detail": "Keep exits clear.",
       "speech": "Attention please. Follow staff instructions and stay calm."
+    },
+    "ALL_CLEAR": {
+      "title": "All clear",
+      "headline": "The alert has ended",
+      "body": "It is safe to continue. Follow any further directions from staff.",
+      "detail": "Thank you for your patience.",
+      "speech": "All clear. The alert has ended. Follow any further directions from staff."
     }
   }
 }

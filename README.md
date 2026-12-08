@@ -677,7 +677,7 @@ The heatmap engine is a standalone microservice that other systems can call. Int
 | `Crowd-density_Heatmap/backend/.env` (copy from `.env.example`) | Heatmap engine: YOLO model and device, heatmap look (`HEATMAP_SIGMA`, `HEATMAP_COLORMAP`, `HEATMAP_MODE`), crowd-level thresholds, max cameras, database and Redis URLs, logging |
 | `data/cctv_device_slots.json` | Which camera ID owns which quarter of the digital-twin floor plan (max 4) |
 | `data/camera_calibrations.json` | Per-camera homography points (camera pixels to floor plan) |
-| `server/config/venue.json` (or `VENUE_CONFIG`) | Venue name, capacity, thresholds, the telemetry camera and the area it covers (`coverage`: `scope` zone or venue, `name`, `capacity`), help contact, assembly points and the message for each hazard. The bundled file is marked `isExample` and can not be used for live alerts. |
+| `server/config/venue.json` (or `VENUE_CONFIG`) | Venue name, capacity, thresholds, the telemetry camera and the area it covers (`coverage`: `scope` zone or venue, `name`, `capacity`), help contact, assembly points, the message for each hazard, `messages.EARTHQUAKE.evacuate` (wording once the shaking stops), `messages.ALL_CLEAR` and `allClearSeconds` (how long screens show the all-clear, default 300). The bundled file is marked `isExample` and can not be used for live alerts. |
 | `src/multi_camera_manager.py` | `MAX_CCTV_DEVICES = 4`, `STAMPEDE_RISK_THRESHOLD = 0.60`, `STALE_RESULT_SEC = 3`. The control room is for evaluation: its alerts need motion risk, and stale cameras drop out of totals. |
 
 Central server environment variables:
@@ -688,7 +688,7 @@ Central server environment variables:
 | `OPERATOR_ACCOUNTS` | Named logins instead, `name:password,name:password`; the audit log records who acted |
 | `LIVE_ALERTS=enabled` | Allow live alerts. Off by default (drills only). The relay refuses to start unless the venue file is ready and `OPERATOR_ACCOUNTS` and `CROWDSHIELD_SECRET` are set. |
 | `CROWDSHIELD_SECRET` | Signs operator sessions; set it so sessions survive restarts |
-| `MANAGED_DISPLAYS` | Enrolled billboards, `id:key,id:key`. Open each as `/billboard?device=<id>&key=<key>`. The dashboard then shows how many of them drew each alert and which are missing. |
+| `MANAGED_DISPLAYS` | Roster of enrolled billboards, `lobby-1,gate-2:drill` (`:drill` puts a screen on the drill roster). No keys: enroll each screen from the dashboard's Digital Billboard panel, which makes a one-time link (10 minutes). The screen swaps it for its own session, kept in its browser storage; Re-enroll or Revoke ends that session at once. Each incident fixes its expected roster when raised, so offline screens stay listed as missing. |
 | `TELEMETRY_KEY` | Lets a camera service push counts to `POST /relay/telemetry` |
 | `CROWDVISION_URL`, `CROWD_CAMERA_ID` | Poll one CrowdVision camera for the crowd count (URL includes `/api/v1`) |
 | `SIMULATE_CROWD=1` | Random demo numbers, always labelled simulated |

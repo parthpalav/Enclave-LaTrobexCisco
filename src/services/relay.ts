@@ -70,3 +70,85 @@ export function publicUrl(path: string): string {
   const base = (import.meta.env.VITE_PUBLIC_URL as string | undefined) || window.location.origin;
   return `${base.replace(/\/$/, '')}${path}`;
 }
+
+// ---- Enrolled screens ----
+
+const DISPLAY_SESSION_KEY = 'crowdshield.displaySession';
+
+export interface DisplaySession {
+  deviceId: string;
+  audience: 'live' | 'drill';
+  session: string;
+}
+
+/** This screen's enrollment, kept in its own storage, never in the URL. */
+export function getDisplaySession(): DisplaySession | null {
+  try {
+    const saved = JSON.parse(safeStorage('local')?.getItem(DISPLAY_SESSION_KEY) || 'null');
+    return saved && typeof saved.session === 'string' ? saved : null;
+  } catch {
+    return null;
+  }
+}
+
+export function setDisplaySession(value: DisplaySession | null): void {
+  const store = safeStorage('local');
+  if (!store) return;
+  if (value) store.setItem(DISPLAY_SESSION_KEY, JSON.stringify(value));
+  else store.removeItem(DISPLAY_SESSION_KEY);
+}
+
+/** Swaps a one-time enrollment code for this screen's session. */
+export async function enrollDisplay(code: string): Promise<DisplaySession> {
+  const res = await fetch(`${relayBase}/relay/displays/enroll`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ code }),
+  });
+  if (!res.ok) throw new Error(res.status === 401 ? 'This enrollment link has expired or was already used.' : 'Enrollment failed. Try again.');
+  return res.json();
+}
+
+async function operatorPost<T>(token: string, path: string): Promise<T> {
+  const res = await fetch(`${relayBase}/relay${path}`, { method: 'POST', headers: { Authorization: `Bearer ${token}` } });
+  if (!res.ok) throw new Error(`Request failed (${res.status}).`);
+  return res.json();
+}
+
+export const createEnrollment = (token: string, deviceId: string) =>
+  operatorPost<{ deviceId: string; code: string; expiresAt: number }>(token, `/displays/${encodeURIComponent(deviceId)}/enrollment`);
+
+export const revokeDisplay = (token: string, deviceId: string) =>
+  operatorPost<{ ok: true }>(token, `/displays/${encodeURIComponent(deviceId)}/revoke`);
+
+// ---- Commands awaiting a definite answer ----
+
+const PENDING_KEY = 'crowdshield.pendingCommands';
+
+/** A command whose answer has not arrived. Kept in this tab's session storage so a reload can still retry it safely. */
+export interface PendingCommand {
+  /** The sign-in that issued it. Another operator in the same tab never sees or retries it. */
+  owner: string;
+  key: string;
+  label: string;
+  event: 'incident:raise' | 'incident:phase' | 'incident:clear';
+  args: Record<string, unknown>;
+  requestId: string;
+  issuedAt: number;
+}
+
+export function getPendingCommands(owner: string): PendingCommand[] {
+  try {
+    const saved = JSON.parse(safeStorage('session')?.getItem(PENDING_KEY) || '[]');
+    return Array.isArray(saved) ? saved.filter((p) => p && p.owner === owner) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function setPendingCommands(list: PendingCommand[]): void {
+  const store = safeStorage('session');
+  if (!store) return;
+  if (list.length) store.setItem(PENDING_KEY, JSON.stringify(list));
+  else store.removeItem(PENDING_KEY);
+}
