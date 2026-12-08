@@ -113,5 +113,9 @@ for (const signal of ['SIGINT', 'SIGTERM']) {
     logger.warn('Relay shutdown', `Received ${signal}`);
     io.close();
     server.close(() => process.exit(0));
+    // Idle keep-alive sockets (a reverse proxy keeps some open) would hold close() until Docker
+    // SIGKILLs the relay, which leaves the data lock behind. Exiting runs the lock release.
+    server.closeAllConnections();
+    setTimeout(() => process.exit(0), 1000).unref();
   });
 }

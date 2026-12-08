@@ -1049,6 +1049,50 @@ test('a failed restore rolls back without leaving files that only existed in the
   assert.deepEqual(recover(target), { recovered: false });
 });
 
+test('recovery refuses a marker written by the old restore format and changes nothing', (t) => {
+  const os = require('os');
+  const path = require('path');
+  const { recover, MARKER } = require('../scripts/restore');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'legacy-marker-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const marker = JSON.stringify({ stamp: 'x', staging: '.restore-x', kept: 'pre-restore-x', stateName: 'incidents-v.json', files: {} });
+  fs.writeFileSync(path.join(dir, MARKER), marker);
+  fs.writeFileSync(path.join(dir, 'incidents-v.json'), '{"revision":3}');
+  assert.throws(() => recover(dir), /legacy restore marker/);
+  assert.equal(fs.readFileSync(path.join(dir, MARKER), 'utf8'), marker, 'the marker stays, so the relay stays blocked');
+  assert.equal(fs.readFileSync(path.join(dir, 'incidents-v.json'), 'utf8'), '{"revision":3}');
+});
+
+test('SIGTERM stops the relay promptly and releases the data lock while a proxy holds idle keep-alive sockets', async (t) => {
+  const os = require('os');
+  const path = require('path');
+  const http = require('http');
+  const { spawn } = require('child_process');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sigterm-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const port = 20000 + Math.floor(Math.random() * 20000);
+  const relay = spawn(process.execPath, ['server.js'], {
+    cwd: path.join(__dirname, '..'),
+    env: { ...process.env, DATA_DIR: dir, PORT: String(port), LIVE_ALERTS: 'disabled', OPERATOR_PASSWORD: 'x', CROWDSHIELD_SECRET: 'y' },
+    stdio: 'ignore',
+  });
+  t.after(() => relay.kill('SIGKILL'));
+  const agent = new http.Agent({ keepAlive: true });
+  const get = () => new Promise((resolve, reject) => http.get({ port, path: '/relay/health', agent }, (res) => { res.resume(); res.on('end', () => resolve(res.statusCode)); }).on('error', reject));
+  for (let i = 0; ; i += 1) {
+    try { if ((await get()) === 200) break; } catch (err) { if (i > 100) throw err; }
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  assert.ok(fs.existsSync(path.join(dir, 'relay.lock')));
+  const started = Date.now();
+  const exited = new Promise((resolve) => relay.on('exit', resolve));
+  relay.kill('SIGTERM');
+  assert.equal(await exited, 0);
+  assert.ok(Date.now() - started < 2500, `took ${Date.now() - started} ms`);
+  assert.ok(!fs.existsSync(path.join(dir, 'relay.lock')), 'the lock is released, so a restore can start at once');
+  agent.destroy();
+});
+
 test('a relay will not start on a folder with an interrupted restore', async () => {
   const os = require('os');
   const path = require('path');
