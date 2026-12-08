@@ -67,11 +67,12 @@ Restore checks the whole backup before it changes anything. It refuses in these 
 - the backup is for another venue
 - the backup is older than the state in `/data`. Add `--allow-older` only when you mean to go back; commands issued after the backup are lost, and their retries apply again.
 
-The files it replaces go to `/data/pre-restore-<time>/`.
+A verified copy of the files it replaces stays in `/data/pre-restore-<time>/`. Allow disk space for both the old and staged checkpoints.
 
-Restore holds the data lock for the whole run, so a relay cannot start in the middle. Before it moves anything, it writes `/data/restore-in-progress.json`. If the restore is interrupted (crash, power loss, I/O error), the relay refuses to start and names the fix. To recover:
+Restore holds the data lock for the whole run, so a relay cannot start in the middle. It saves both checkpoints and atomically writes `/data/restore-in-progress.json` before replacing any relay file. If the restore is interrupted (crash, power loss, I/O error), the relay refuses to start and names the fix. To recover:
 - `dc run --rm --no-deps relay node scripts/restore.js --recover /data`
-- This completes the switch when the staged copy is intact. Otherwise it puts the previous files back exactly.
+- Recovery installs the complete staged copy when it passes verification. If the staged copy is incomplete, recovery reinstalls the full previous checkpoint and removes any files introduced by the interrupted restore. If neither checkpoint passes verification, leave the relay stopped and restore from a known good off-host copy.
+- If recovery reports a legacy marker, preserve the volume and recover on a copy with the image that wrote it before upgrading.
 - Then `dc start relay`.
 
 Restore never undoes security state. Sign-outs in `/data` are merged into the restored list. The current enrolled-screen sessions are kept, so a screen revoked after the backup stays revoked. After a rollback (`--allow-older`), rotate `CROWDSHIELD_SECRET` if you need every operator session issued since the backup to end.

@@ -56,6 +56,8 @@ jobs:
         run: ../../scripts/fetch_models.sh "$PWD"
       - run: ruff check app
       - run: pytest -q
+        env:
+          REQUIRE_YOLO_TESTS: "1"
 
   crowdvision-frontend:
     name: CrowdVision frontend build

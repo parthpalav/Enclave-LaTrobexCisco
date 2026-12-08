@@ -976,19 +976,19 @@ test('a restore interrupted at any switch step recovers to the complete old or n
   };
   const reopen = (dir) => new (require('../lib/incidentStore').IncidentStore)({ dir, venueId: relay.store.venueId }).snapshot();
 
-  // 1. Crash while moving the old files aside (one moved, the rest not).
+  // 1. Crash after installing one new file.
   let moved = 0;
   const a = copyOfLive();
-  assert.throws(() => restore(out.dest, a, { allowOlder: true, hooks: { beforeMove: () => { if ((moved += 1) === 2) boom(); } } }), /injected/);
+  assert.throws(() => restore(out.dest, a, { allowOlder: true, hooks: { beforeInstall: () => { if ((moved += 1) === 2) boom(); } } }), /injected/);
   assert.ok(fs.existsSync(path.join(a, MARKER)), 'the marker stops a relay starting on a half-switched folder');
   assert.deepEqual(recover(a), { recovered: true, rolledBack: false });
   assert.deepEqual(reopen(a).drill, newDrill);
   assert.ok(!fs.existsSync(path.join(a, MARKER)));
 
-  // 2. Crash after everything moved aside, before anything was put in place: the reviewer's empty-store case.
+  // 2. An interruption before activation leaves the original files in place.
   const b = copyOfLive();
   assert.throws(() => restore(out.dest, b, { allowOlder: true, hooks: { beforeActivate: boom } }), /injected/);
-  assert.equal(fs.existsSync(path.join(b, path.basename(relay.store.stateFile))), false);
+  assert.deepEqual(reopen(b), oldSnapshot);
   recover(b);
   assert.deepEqual(reopen(b).drill, newDrill);
 
@@ -1002,11 +1002,11 @@ test('a restore interrupted at any switch step recovers to the complete old or n
   assert.deepEqual(recover(c), { recovered: true, rolledBack: true });
   assert.deepEqual(reopen(c), oldSnapshot);
 
-  // 4. The state file cannot be installed (I/O error during the switch): the restore itself rolls back.
+  // 4. The state file cannot be installed (I/O error during the switch): recovery finishes it later.
   const d = copyOfLive();
   const rename = fs.renameSync;
   const fail = t.mock.method(fs, 'renameSync', (from, to) => {
-    if (String(from).includes('.restore-') && String(to).endsWith(path.basename(relay.store.stateFile))) throw new Error('EIO');
+    if (String(from).endsWith(`${MARKER}.install`) && String(to).endsWith(path.basename(relay.store.stateFile))) throw new Error('EIO');
     return rename(from, to);
   });
   assert.throws(() => restore(out.dest, d, { allowOlder: true }), /EIO/);
@@ -1014,6 +1014,39 @@ test('a restore interrupted at any switch step recovers to the complete old or n
   assert.ok(fs.existsSync(path.join(d, MARKER)));
   recover(d); // the staged state file is still there, so recovery completes the switch
   assert.deepEqual(reopen(d).drill, newDrill);
+});
+
+test('a failed restore rolls back without leaving files that only existed in the backup', (t) => {
+  const os = require('os');
+  const path = require('path');
+  const { backup } = require('../scripts/backup');
+  const { restore, recover, MARKER } = require('../scripts/restore');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'rollback-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  const source = path.join(root, 'source');
+  const target = path.join(root, 'target');
+  const stateName = 'incidents-venue.json';
+  const receiptName = 'receipts-venue.json';
+  fs.mkdirSync(source);
+  fs.mkdirSync(target);
+  const original = JSON.stringify({ revision: 2 });
+  fs.writeFileSync(path.join(target, stateName), original);
+  fs.writeFileSync(path.join(source, stateName), JSON.stringify({ revision: 1 }));
+  fs.writeFileSync(path.join(source, receiptName), '{}');
+  const out = backup(source, path.join(root, 'backups'));
+
+  assert.throws(() => restore(out.dest, target, { allowOlder: true, hooks: {
+    beforeActivate: () => {
+      const marker = JSON.parse(fs.readFileSync(path.join(target, MARKER)));
+      fs.rmSync(path.join(target, marker.staging, stateName));
+      throw new Error('injected interruption with a damaged candidate');
+    },
+  } }), /injected interruption/);
+  assert.deepEqual(recover(target), { recovered: true, rolledBack: true });
+  assert.equal(fs.readFileSync(path.join(target, stateName), 'utf8'), original);
+  assert.equal(fs.existsSync(path.join(target, receiptName)), false);
+  assert.deepEqual(recover(target), { recovered: false });
 });
 
 test('a relay will not start on a folder with an interrupted restore', async () => {

@@ -91,41 +91,49 @@ function keepSecurityState(dataDir, data, venueId) {
   return out;
 }
 
-/**
- * Puts the staged files in place (state last), checks every one, then removes the marker.
- * If the staged copy is incomplete it puts the old files back instead. Safe to run again after a crash at any step.
- */
-function activate(dataDir, marker) {
-  const staging = path.join(dataDir, marker.staging);
-  const kept = path.join(dataDir, marker.kept);
-  const names = Object.keys(marker.files);
-  const order = [...names.filter((n) => n !== marker.stateName), marker.stateName];
-  for (const name of order) {
-    if (fs.existsSync(path.join(staging, name))) fs.renameSync(path.join(staging, name), path.join(dataDir, name));
-  }
-  const ok = names.every((name) => {
+/** Read and verify the whole checkpoint before replacing any live file. */
+function readCheckpoint(dir, hashes) {
+  const files = {};
+  for (const [name, digest] of Object.entries(hashes)) {
+    const file = path.join(dir, name);
     try {
-      return sha256(fs.readFileSync(path.join(dataDir, name))) === marker.files[name];
-    } catch {
-      return false;
+      const bytes = fs.readFileSync(file);
+      if (sha256(bytes) !== digest) return null;
+      files[name] = { bytes, mode: fs.statSync(file).mode & 0o777 };
+    } catch (err) {
+      if (err.code === 'ENOENT') return null;
+      throw err;
     }
-  });
-  if (ok) {
-    syncDir(dataDir);
-    fs.rmSync(staging, { recursive: true, force: true });
-    fs.rmSync(path.join(dataDir, MARKER), { force: true });
-    syncDir(dataDir);
-    return { rolledBack: false };
   }
-  // The new copy cannot be completed: return to exactly the old files.
-  const old = fs.existsSync(kept) ? fs.readdirSync(kept) : [];
-  for (const name of names) if (old.includes(name)) fs.rmSync(path.join(dataDir, name), { force: true });
-  for (const name of old) fs.renameSync(path.join(kept, name), path.join(dataDir, name));
+  return files;
+}
+
+/** Both checkpoints stay intact until a complete switch has reached disk. */
+function activate(dataDir, marker, beforeInstall) {
+  if (!marker.oldFiles) throw new Error('legacy restore marker; preserve the data folder and recover with the tool that created it');
+  const staging = path.join(dataDir, marker.staging);
+  const candidate = readCheckpoint(staging, marker.files);
+  const files = candidate || readCheckpoint(path.join(dataDir, marker.kept), marker.oldFiles);
+  if (!files) throw new Error('neither restore checkpoint is complete; the relay remains blocked');
+
+  const names = Object.keys(files);
+  const ordered = names.filter((name) => name !== marker.stateName);
+  if (files[marker.stateName]) ordered.push(marker.stateName);
+  const pending = path.join(dataDir, `${MARKER}.install`);
+  for (const name of ordered) {
+    beforeInstall?.(name);
+    fs.rmSync(pending, { force: true });
+    writeSynced(pending, files[name].bytes, files[name].mode);
+    fs.renameSync(pending, path.join(dataDir, name));
+  }
+  for (const name of fs.readdirSync(dataDir).filter((entry) => PATTERN.test(entry))) {
+    if (!Object.hasOwn(files, name)) fs.rmSync(path.join(dataDir, name));
+  }
+  syncDir(dataDir);
+  fs.rmSync(path.join(dataDir, MARKER));
   syncDir(dataDir);
   fs.rmSync(staging, { recursive: true, force: true });
-  fs.rmSync(path.join(dataDir, MARKER), { force: true });
-  syncDir(dataDir);
-  return { rolledBack: true };
+  return { rolledBack: !candidate };
 }
 
 function lockOrExplain(dataDir) {
@@ -153,7 +161,7 @@ function restore(backupDir, dataDir, { venue = null, allowOlder = false, now = n
 
     const final = keepSecurityState(dataDir, data, manifest.venueId);
     const stamp = now.toISOString().replace(/[:.]/g, '-');
-    const marker = { stamp, staging: `.restore-${stamp}`, kept: `pre-restore-${stamp}`, stateName, revision: manifest.revision, files: {} };
+    const marker = { stamp, staging: `.restore-${stamp}`, kept: `pre-restore-${stamp}`, stateName, revision: manifest.revision, files: {}, oldFiles: {} };
     const staging = path.join(dataDir, marker.staging);
     fs.rmSync(staging, { recursive: true, force: true }); // left by a restore that stopped before switching anything
     fs.mkdirSync(staging, { mode: 0o700 });
@@ -163,19 +171,25 @@ function restore(backupDir, dataDir, { venue = null, allowOlder = false, now = n
       if (sha256(fs.readFileSync(path.join(staging, name))) !== marker.files[name]) throw new Error(`staged ${name} does not match`);
     }
     syncDir(staging);
-    writeSynced(path.join(dataDir, MARKER), Buffer.from(JSON.stringify(marker, null, 2)));
-    syncDir(dataDir);
 
     const kept = path.join(dataDir, marker.kept);
     const old = fs.readdirSync(dataDir).filter((f) => PATTERN.test(f));
-    fs.mkdirSync(kept, { recursive: true, mode: 0o700 });
+    if (old.length) fs.mkdirSync(kept, { mode: 0o700 });
     for (const name of old) {
-      hooks.beforeMove?.(name);
-      fs.renameSync(path.join(dataDir, name), path.join(kept, name));
+      const source = path.join(dataDir, name);
+      const bytes = fs.readFileSync(source);
+      writeSynced(path.join(kept, name), bytes, fs.statSync(source).mode & 0o777);
+      marker.oldFiles[name] = sha256(bytes);
     }
+    if (old.length) syncDir(kept);
+
+    const markerFile = path.join(dataDir, MARKER);
+    writeSynced(`${markerFile}.tmp`, Buffer.from(JSON.stringify(marker, null, 2)));
+    fs.renameSync(`${markerFile}.tmp`, markerFile);
     syncDir(dataDir);
+
     hooks.beforeActivate?.();
-    const { rolledBack } = activate(dataDir, marker);
+    const { rolledBack } = activate(dataDir, marker, hooks.beforeInstall);
     if (rolledBack) throw new Error('the staged copy could not be put in place; the previous files were put back');
     return { revision: manifest.revision, venueId: manifest.venueId, files: Object.keys(final), kept: old.length ? kept : null };
   } finally {
@@ -185,10 +199,16 @@ function restore(backupDir, dataDir, { venue = null, allowOlder = false, now = n
 
 /** Finishes or undoes a restore that was interrupted after it wrote its marker. */
 function recover(dataDir) {
-  const marker = readJson(path.join(dataDir, MARKER));
-  if (!marker) return { recovered: false };
+  if (!fs.existsSync(dataDir)) return { recovered: false };
   const lock = lockOrExplain(dataDir);
   try {
+    let marker;
+    try {
+      marker = JSON.parse(fs.readFileSync(path.join(dataDir, MARKER), 'utf8'));
+    } catch (err) {
+      if (err.code === 'ENOENT') return { recovered: false };
+      throw err;
+    }
     return { recovered: true, ...activate(dataDir, marker) };
   } finally {
     lock.release();
