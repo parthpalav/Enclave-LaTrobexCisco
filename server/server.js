@@ -61,6 +61,9 @@ const auth = createAuth({
   telemetryKey: process.env.TELEMETRY_KEY,
 });
 const store = new IncidentStore({ dir: dataDir, venueId: venue.id });
+if (store.current('live')?.state === 'active' && !accounts.length) {
+  logger.alert('A live incident is still active', 'No OPERATOR_ACCOUNTS are set, so nobody can move it on or end it. Set named accounts and restart.');
+}
 const cameraId = process.env.CROWD_CAMERA_ID || venue.telemetry.cameraId;
 let authority = 'push';
 if (process.env.CROWDVISION_URL) authority = 'poll';

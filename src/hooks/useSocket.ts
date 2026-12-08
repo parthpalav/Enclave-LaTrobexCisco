@@ -108,7 +108,7 @@ export interface ReceiptSummary {
   /** Drawn while the page was in view. Still not a person acknowledging it. */
   visible: number;
   /** Enrolled screens: the roster fixed at raise, how many drew this revision, which have not, and which drew it only after it was replaced. */
-  managed?: { expected: number; rendered: number; visible: number; missing: string[]; late: string[] };
+  managed?: { expected: number; rendered: number; visible: number; missing: string[]; late: string[]; offline?: string[] };
   /** The same result for each revision of this incident the relay still holds, oldest first. */
   revisions?: Omit<ReceiptSummary, 'incidentId' | 'state' | 'revisions'>[];
 }

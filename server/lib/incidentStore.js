@@ -305,6 +305,18 @@ class IncidentStore {
     return { incident: updated, changed: true };
   }
 
+  /**
+   * Records an action that is not an incident transition (screen enroll or revoke) in the same audit log,
+   * through the same outbox, so it survives a crash like any incident entry. Throws if it cannot be saved.
+   */
+  appendAudit(audit) {
+    const next = structuredClone(this.state);
+    next.outbox.push({ at: this.now().toISOString(), venueId: this.venueId, ...audit });
+    this._write(next);
+    this.state = next;
+    this._flushOutbox();
+  }
+
   recentAudit(limit = 50) {
     let lines;
     try {

@@ -9,7 +9,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 
-const PATTERN = /^(incidents-.+\.json|audit-.+\.jsonl|revoked-sessions-.+\.json|displays-.+\.json)$/;
+const PATTERN = /^(incidents-.+\.json|audit-.+\.jsonl|revoked-sessions-.+\.json|displays-.+\.json|receipts-.+\.json)$/;
 const STATE = /^incidents-(.+)\.json$/;
 const FORMAT = 1;
 const ATTEMPTS = 5;

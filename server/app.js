@@ -95,11 +95,22 @@ function createRelay({ venue, auth, store, crowd = null, logger = defaultLogger,
 
   relay.get('/venue', (req, res) => res.json(publicVenue(venue, { liveEnabled })));
 
+  // Screen enroll and revoke go into the incident audit log. The action has already happened when this runs,
+  // so a failed write is raised loudly (and /relay/health turns 503) rather than undoing it.
+  const audit = (entry) => {
+    try {
+      store.appendAudit(entry);
+    } catch (err) {
+      logger.alert('Audit entry not saved', `${entry.action} ${entry.deviceId}: ${err.message}`);
+    }
+  };
+
   // Enrolling a screen: an operator makes a one-time code (10 minutes), the screen swaps it for its own session.
   relay.post('/displays/:id/enrollment', requireOperator, (req, res) => {
     const created = registry.createEnrollment(req.params.id, req.operator.name);
     if (!created) return res.status(404).json({ error: 'unknown_display' });
     logger.info('Display enrollment code created', `${req.params.id} by ${req.operator.name}`);
+    audit({ action: 'display_enrollment_code', deviceId: req.params.id, actor: req.operator.name });
     res.json({ deviceId: req.params.id, ...created });
   });
 
@@ -120,6 +131,7 @@ function createRelay({ venue, auth, store, crowd = null, logger = defaultLogger,
     sockets.disconnectDevice(enrolled.deviceId); // the screen it replaces, if any, loses its session now
     sockets.emitDisplays();
     logger.info('Display enrolled', `${enrolled.deviceId} (${enrolled.audience})`);
+    audit({ action: 'display_enrolled', deviceId: enrolled.deviceId, audience: enrolled.audience, actor: registry.sessions[enrolled.deviceId]?.enrolledBy || null });
     res.json(enrolled);
   });
 
@@ -135,6 +147,7 @@ function createRelay({ venue, auth, store, crowd = null, logger = defaultLogger,
     sockets.disconnectDevice(req.params.id);
     sockets.emitDisplays();
     logger.warn('Display revoked', `${req.params.id} by ${req.operator.name}`);
+    audit({ action: 'display_revoked', deviceId: req.params.id, actor: req.operator.name });
     res.json({ ok: true });
   });
 

@@ -132,6 +132,17 @@ A pass needs three things:
 4. Incident state and the audit log keep their file format across these releases. If a release ever changes the format, its notes will say so. In that case, restore the backup taken with that release.
 5. Run the section 3 checks.
 
+### Upgrading from `985102e` (the first pilot build)
+
+Checked 2026-12-08 on scratch data with real relay processes, in both directions.
+
+1. End every incident and back up (section 4). A drill or live incident raised by the old build has no per-phase wording, so the new build refuses to move it to evacuate (`phase_message_missing`). Clearing it still works.
+2. Add `messages.EARTHQUAKE.evacuate` and `messages.ALL_CLEAR` (and optionally `allClearSeconds`) to your venue file. The new build refuses to start without them and names the missing keys.
+3. Change `MANAGED_DISPLAYS` from `id:key` to `id` or `id:drill`. The new build refuses the old form. After the upgrade, enroll each screen from the dashboard with its one-time link, because old keys no longer work.
+4. Deploy, then run section 3.
+
+Rollback to `985102e` on the same data works: the old build reads the new state and ignores `receipts-*`, `displays-*` and `relay.lock`. Put the old `MANAGED_DISPLAYS` keys back, and reload dashboards, because the old build does not understand the new command envelope.
+
 ## 9. Measured load (loopback)
 
 `cd server && npm run loadtest -- --displays 1000 --rounds 5` starts a relay on this machine and connects N drill screens over loopback. Each screen acknowledges every revision. The test times three things for each raise and clear:

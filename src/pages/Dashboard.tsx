@@ -297,6 +297,9 @@ const OperatorConsole: React.FC<OperatorConsoleProps> = ({ token, onSignOut }) =
             {delivery?.revision === incident.revision && delivery.managed && delivery.managed.missing.length > 0 && (
               <span className="font-mono font-bold">missing: {delivery.managed.missing.join(', ')}</span>
             )}
+            {delivery?.revision === incident.revision && delivery.managed?.offline && delivery.managed.offline.length > 0 && (
+              <span className="font-mono">offline now: {delivery.managed.offline.join(', ')}</span>
+            )}
             {!isCleared && incident.phase === 'shelter' && (
               <button
                 onClick={() => handleEvacuate(incident)}

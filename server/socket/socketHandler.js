@@ -1,3 +1,5 @@
+const fs = require('fs');
+const path = require('path');
 const { HAZARDS, buildPhaseMessages, publicVenue } = require('../lib/venue');
 const { MODES, CommandError } = require('../lib/incidentStore');
 const { publicCrowd } = require('../lib/crowdState');
@@ -49,11 +51,48 @@ function parseManagedDisplays(value) {
   });
 }
 
+function loadReceipts(file) {
+  const receipts = new Map();
+  let saved = {};
+  try {
+    saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch {
+    // none yet, or unreadable: start empty rather than refuse to start
+  }
+  for (const [id, byRev] of Object.entries(saved)) {
+    receipts.set(id, new Map(Object.entries(byRev).map(([rev, byDevice]) => [Number(rev), new Map(Object.entries(byDevice))])));
+  }
+  return receipts;
+}
+
 function initSocketHandler(io, { auth, store, venue, logger, crowd, liveEnabled = false, registry }) {
   const managedDisplays = registry.displays;
   // incidentId -> Map(revision -> Map(deviceId -> receipt)), for current incidents only.
-  // shortcut: receipts live in memory, so a restart keeps only what screens re-report for the current revision. Durable delivery history is T11.
-  const receipts = new Map();
+  // Enrolled-screen receipts are saved next to the incident state, so a restart never turns a screen that
+  // drew an alert into "missing". Anonymous browser counts stay in memory: they are tallies, not a roster.
+  const receiptsFile = path.join(path.dirname(store.stateFile), `receipts-${venue.id}.json`);
+  const receipts = loadReceipts(receiptsFile);
+  function saveReceipts() {
+    const out = {};
+    for (const [id, byRevision] of receipts) {
+      for (const [rev, byDevice] of byRevision) {
+        for (const [deviceId, entry] of byDevice) if (entry.managed) ((out[id] ||= {})[rev] ||= {})[deviceId] = entry;
+      }
+    }
+    const tmp = `${receiptsFile}.tmp`;
+    try {
+      const fd = fs.openSync(tmp, 'w', 0o600);
+      try {
+        fs.writeSync(fd, JSON.stringify(out));
+        fs.fsyncSync(fd);
+      } finally {
+        fs.closeSync(fd);
+      }
+      fs.renameSync(tmp, receiptsFile);
+    } catch (err) {
+      logger.warn('Could not save screen receipts', err.message); // the in-memory view is still right until a restart
+    }
+  }
 
   io.use((socket, next) => {
     const { token, clientType, audience, deviceId, deviceSession } = socket.handshake.auth || {};
@@ -105,7 +144,9 @@ function initSocketHandler(io, { auth, store, venue, logger, crowd, liveEnabled 
   /** The receipts of one revision. The current revision's bucket is opened on demand; older ones only exist if they were opened while current. */
   function revisionReceipts(incident, revision = incident.revision) {
     const currentIds = new Set(MODES.map((m) => store.current(m)).filter(Boolean).map((i) => i.id));
-    for (const id of receipts.keys()) if (!currentIds.has(id)) receipts.delete(id);
+    let pruned = false;
+    for (const id of receipts.keys()) if (!currentIds.has(id)) pruned = receipts.delete(id);
+    if (pruned) saveReceipts();
     let byRevision = receipts.get(incident.id);
     if (!byRevision) receipts.set(incident.id, (byRevision = new Map()));
     if (!byRevision.has(revision) && revision === incident.revision) {
@@ -135,6 +176,8 @@ function initSocketHandler(io, { auth, store, venue, logger, crowd, liveEnabled 
         rendered: has('renderedAt').length,
         visible: has('visibleAt').length,
         missing: expected.filter((id) => !byDevice.get(id)?.renderedAt),
+        // Not connected right now. Separate from missing: a screen can have drawn the alert and gone offline since.
+        offline: expected.filter((id) => !displays().some((s) => s.data.managed && s.data.deviceId === id)),
         // Drew this revision only after a newer one had replaced it.
         late: has('late'),
       };
@@ -225,6 +268,10 @@ function initSocketHandler(io, { auth, store, venue, logger, crowd, liveEnabled 
       socket.on('disconnect', () => clearTimeout(expiry));
     }
 
+    // Whoever may raise a live alert is who may move it on or end it: a person, never the shared drill password,
+    // whatever LIVE_ALERTS says now. A live incident saved earlier keeps that rule after a config change.
+    const liveNeedsName = (incidentId) => socket.data.shared && store.findById(incidentId)?.mode === 'live';
+
     socket.on('incident:raise', (data = {}, ack) => {
       if (role !== 'operator') return reply(ack, { ok: false, error: 'forbidden' });
       if (!sessionValid()) return reply(ack, { ok: false, error: 'session_expired' });
@@ -270,6 +317,7 @@ function initSocketHandler(io, { auth, store, venue, logger, crowd, liveEnabled 
       if (!sessionValid()) return reply(ack, { ok: false, error: 'session_expired' });
       const envelope = readEnvelope(data);
       if (envelope.error) return reply(ack, { ok: false, error: envelope.error });
+      if (liveNeedsName(data.incidentId)) return reply(ack, { ok: false, error: 'named_account_required' });
       const result = run('clear', () => store.clear({ incidentId: data.incidentId, actor, ...envelope }));
       if (!result.ok) return reply(ack, result);
       if (result.changed && !result.replayed) { // a replay answers only the requester
@@ -285,6 +333,7 @@ function initSocketHandler(io, { auth, store, venue, logger, crowd, liveEnabled 
       if (!sessionValid()) return reply(ack, { ok: false, error: 'session_expired' });
       const envelope = readEnvelope(data);
       if (envelope.error) return reply(ack, { ok: false, error: envelope.error });
+      if (liveNeedsName(data.incidentId)) return reply(ack, { ok: false, error: 'named_account_required' });
       const result = run('phase', () => store.setPhase({ incidentId: data.incidentId, phase: data.phase, actor, ...envelope }));
       if (!result.ok) return reply(ack, result);
       if (result.changed && !result.replayed) { // a replay answers only the requester
@@ -304,11 +353,13 @@ function initSocketHandler(io, { auth, store, venue, logger, crowd, liveEnabled 
       const byDevice = revisionReceipts(incident, data.revision);
       if (!byDevice) return; // a revision this relay never held open
       const entry = byDevice.get(socket.data.deviceId) || { clientType, managed: socket.data.managed };
-      if (!entry[field]) {
+      const fresh = !entry[field];
+      if (fresh) {
         entry[field] = new Date().toISOString();
         if (field === 'renderedAt' && data.revision < incident.revision) entry.late = true;
       }
       byDevice.set(socket.data.deviceId, entry);
+      if (entry.managed && fresh) saveReceipts();
       io.to('operators').emit('incident-receipts', receiptSummary(incident));
     });
 

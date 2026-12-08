@@ -703,7 +703,7 @@ test('enrolled screens join with a one-time code, never a key in the URL, and fo
   await waitFor(() => received(lobby, 'incident').length);
   lobby.emit('incident:receipt', { incidentId: incident.id, revision: incident.revision, stage: 'rendered' });
   const summary = await waitFor(() => received(op, 'incident-receipts').find((r) => r.managed?.rendered === 1));
-  assert.deepEqual(summary.managed, { expected: 2, rendered: 1, visible: 0, missing: ['gate-2'], late: [] });
+  assert.deepEqual(summary.managed, { expected: 2, rendered: 1, visible: 0, missing: ['gate-2'], late: [], offline: ['gate-2'] });
 });
 
 test('re-enrolling or revoking a screen ends its old session at once and after a restart', async (t) => {
@@ -749,7 +749,7 @@ test('the enrolled roster is fixed at raise: offline screens stay missing, also 
   lobby.emit('incident:receipt', { incidentId: incident.id, revision: incident.revision, stage: 'visible' });
   phone.emit('incident:receipt', { incidentId: incident.id, revision: incident.revision, stage: 'rendered' });
   const summary = await waitFor(() => received(op, 'incident-receipts').find((r) => r.managed?.visible === 1 && r.rendered === 1));
-  assert.deepEqual(summary.managed, { expected: 2, rendered: 1, visible: 1, missing: ['gate-2'] , late: [] }, 'not 1/1');
+  assert.deepEqual(summary.managed, { expected: 2, rendered: 1, visible: 1, missing: ['gate-2'], late: [], offline: ['gate-2'] }, 'not 1/1');
   assert.deepEqual(summary.byType, { attendee: { received: 0, rendered: 1, visible: 0 } }, 'enrolled screens are not counted as anonymous browsers');
 
   // lobby-1 goes offline mid-drill: the next revision still expects it.
@@ -775,6 +775,10 @@ test('the enrolled roster is fixed at raise: offline screens stay missing, also 
   const op2 = await second.operator();
   const restored = await waitFor(() => received(op2, 'incident-receipts').find((r) => r.incidentId === incident.id));
   assert.deepEqual(restored.managed.missing, ['lobby-1', 'gate-2']);
+  // What screens reported before the restart is kept: lobby-1 drew the alert and is offline now, which is not "missing".
+  const raiseResult = restored.revisions.find((r) => r.revision === incident.revision).managed;
+  assert.deepEqual([raiseResult.rendered, raiseResult.visible, raiseResult.missing, raiseResult.late, raiseResult.offline],
+    [2, 1, [], ['gate-2'], ['lobby-1', 'gate-2']]);
 });
 
 test('MANAGED_DISPLAYS lists screen ids only, on the live roster unless marked :drill', () => {
@@ -1102,4 +1106,40 @@ test('a sign-out written during a backup is fenced like an incident commit', asy
   };
   const out = backup(relay.dir, fs.mkdtempSync(path.join(os.tmpdir(), 'backup-')), { readFile });
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(out.dest, path.basename(revokedFile)))), { a: 1, b: 2 });
+});
+
+test('a saved live incident can only be moved on or ended by a named operator, even after a config change', async (t) => {
+  const { createAuth } = require('../lib/auth');
+  const first = await startRelay();
+  const op = await first.operator();
+  const live = (await emitAck(op, 'incident:raise', { hazard: 'EARTHQUAKE', mode: 'live' })).incident;
+  assert.equal(live.state, 'active');
+  await first.close();
+
+  // Recovery config: no named accounts, so the shared password works again.
+  const sharedAuth = createAuth({ secret: 'test-secret', operatorPassword: 'pw', telemetryKey: 'tk' });
+  const second = await startRelay({ dir: first.dir, authOverride: sharedAuth });
+  t.after(second.close);
+  const shared = await second.client({ token: sharedAuth.login('pw', 'Anyone', second.store.venueId) });
+  assert.equal((await emitAck(shared, 'incident:phase', { incidentId: live.id, phase: 'evacuate' })).error, 'named_account_required');
+  assert.equal((await emitAck(shared, 'incident:clear', { incidentId: live.id })).error, 'named_account_required');
+  assert.equal(second.store.current('live').state, 'active');
+  assert.equal(second.store.current('live').phase, 'shelter');
+  // Drills stay open to the shared password.
+  assert.equal((await emitAck(shared, 'incident:raise', { hazard: 'FIRE', mode: 'drill' })).ok, true);
+});
+
+test('screen enroll and revoke are in the durable audit log with who did it', async (t) => {
+  const relay = await startRelay({ managedDisplays: [{ id: 'lobby-1', audience: 'live' }] });
+  t.after(relay.close);
+  await relay.enrollDisplay('lobby-1');
+  const token = auth.login('pw', 'Tester', relay.store.venueId);
+  const res = await fetch(`${relay.url}/relay/displays/lobby-1/revoke`, { method: 'POST', headers: { authorization: `Bearer ${token}` } });
+  assert.equal(res.status, 200);
+  const entries = relay.store.recentAudit().filter((e) => e.action.startsWith('display_'));
+  assert.deepEqual(entries.map((e) => [e.action, e.deviceId, e.actor]), [
+    ['display_enrollment_code', 'lobby-1', 'Tester'],
+    ['display_enrolled', 'lobby-1', 'Tester'],
+    ['display_revoked', 'lobby-1', 'Tester'],
+  ]);
 });
