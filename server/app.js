@@ -172,7 +172,12 @@ function createRelay({ venue, auth, store, crowd = null, logger = defaultLogger,
     const found = store.timeline(id);
     if (!found) return null;
     const incident = store.findAny(id);
-    return { ...found, delivery: incident ? sockets.deliveryFor(incident) : null };
+    return {
+      ...found,
+      delivery: incident ? sockets.deliveryFor(incident) : null,
+      // Per step: how fast enrolled screens, open browsers and push reached people. Null once only the audit log is left.
+      results: incident ? sockets.resultsFor(incident, found.events) : null,
+    };
   };
 
   relay.get('/incidents/:id/timeline', requireOperator, (req, res) => {

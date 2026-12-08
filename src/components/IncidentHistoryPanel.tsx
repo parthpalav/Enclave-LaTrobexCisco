@@ -45,11 +45,23 @@ interface ScreenDelivery {
   byRevision: Record<string, { receivedAt: string | null; renderedAt: string | null; visibleAt: string | null; late: boolean }>;
 }
 
+interface StepResult {
+  revision: number;
+  step: string;
+  sentAt: string;
+  actor: string | null;
+  held: boolean;
+  screens: { expected: number; showed: number; missing: string[]; firstMs: number | null; allMs: number | null } | null;
+  browsers: { received: number; showed: number; inView: number; medianMs: number | null; slowestMs: number | null };
+  push: { sent: number; accepted: number; expired: number; failed: number } | null;
+}
+
 interface Timeline {
   incident: Summary | null;
   evidence: 'full' | 'audit_only';
   events: AuditEvent[];
   staffActions: StaffAction[];
+  results: StepResult[] | null;
   delivery: { heldRevisions: number[]; maxRevisionsHeld: number; anonymousCountsSince: string; screens: ScreenDelivery[] } | null;
 }
 
@@ -76,6 +88,63 @@ const ERRORS: Record<string, string> = {
   history_unavailable: 'The relay could not read its history (storage error). Alert controls still work.',
 };
 const time = (iso: string | null | undefined) => (iso ? new Date(iso).toLocaleString() : '—');
+const secs = (ms: number | null) => (ms === null ? '—' : `${(ms / 1000).toFixed(ms < 10_000 ? 1 : 0)} s`);
+const STEP_TEXT = (step: string) => (step.startsWith('phase:') ? `Moved to ${step.slice(6)}` : step === 'raise' ? 'Raised' : 'All clear');
+
+/** Per step: who was reached, how fast, and who was missed. The table a drill debrief starts from. */
+const DrillResults: React.FC<{ results: StepResult[] }> = ({ results }) => (
+  <section aria-label="Drill results">
+    <h3 className="font-bold text-white mb-1">Results</h3>
+    <div className="overflow-x-auto">
+      <table className="w-full text-left text-xs">
+        <thead className="text-slate-400">
+          <tr>
+            <th className="py-1 pr-3">Step</th>
+            <th className="pr-3">Sent</th>
+            <th className="pr-3">Enrolled screens</th>
+            <th className="pr-3">Open phones and browsers</th>
+            <th>Push notifications</th>
+          </tr>
+        </thead>
+        <tbody>
+          {results.map((r) => (
+            <tr key={r.revision} className="border-t border-slate-800 align-top">
+              <td className="py-1 pr-3 font-semibold text-white">{STEP_TEXT(r.step)}</td>
+              <td className="pr-3">{new Date(r.sentAt).toLocaleTimeString()}{r.actor ? ` · ${r.actor}` : ''}</td>
+              <td className="pr-3">
+                {!r.held ? 'no evidence kept' : !r.screens ? 'none enrolled' : (
+                  <>
+                    <span className={r.screens.missing.length ? 'text-amber-300' : 'text-emerald-300'}>
+                      {r.screens.showed} of {r.screens.expected} showed it
+                    </span>
+                    {r.screens.allMs !== null ? `, all within ${secs(r.screens.allMs)}` : r.screens.firstMs !== null ? `, first after ${secs(r.screens.firstMs)}` : ''}
+                    {r.screens.missing.length > 0 && <span className="block text-amber-300">missed: {r.screens.missing.join(', ')}</span>}
+                  </>
+                )}
+              </td>
+              <td className="pr-3">
+                {!r.held ? '—' : r.browsers.received === 0 ? 'none open' : (
+                  `${r.browsers.showed} showed it (${r.browsers.inView} in view)` +
+                  (r.browsers.medianMs !== null ? `, median ${secs(r.browsers.medianMs)}, slowest ${secs(r.browsers.slowestMs)}` : '')
+                )}
+              </td>
+              <td>
+                {!r.push ? '—' : r.push.sent === 0 ? 'no phones opted in' : (
+                  `${r.push.accepted} of ${r.push.sent} accepted by the push service` +
+                  (r.push.expired ? `, ${r.push.expired} expired` : '') + (r.push.failed ? `, ${r.push.failed} failed` : '')
+                )}
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+    <p className="mt-1 text-slate-500">
+      Times are from when the relay sent each step to when each screen reported it drawn. Phone, browser and push figures
+      only cover this relay run; enrolled screens are kept across restarts. "Accepted" means the push service took it, not that a person saw it.
+    </p>
+  </section>
+);
 
 /** Past and current incidents, what each screen did with each step, and what staff did about it. */
 export const IncidentHistoryPanel: React.FC<Props> = ({ token, helpContact, relayNow, onSignOut }) => {
@@ -234,6 +303,7 @@ export const IncidentHistoryPanel: React.FC<Props> = ({ token, helpContact, rela
                     ))}
                   </ol>
                 </section>
+                {selected.results && selected.results.length > 0 && <DrillResults results={selected.results} />}
                 {selected.delivery && (
                   <section>
                     <h3 className="font-bold text-white mb-1">Enrolled screens</h3>
