@@ -85,6 +85,20 @@ curl -fsS --cacert "$WORK/caddy-root.crt" "$BASE_URL/relay/health" >/dev/null
 curl -fsS --cacert "$WORK/caddy-root.crt" "$BASE_URL/api/v1/health" -u "operator:scratch-camera-admin-$$" | tee "$OUT/crowdvision-health.json"
 echo
 
+echo "== protected CSV export through HTTPS"
+log_csv() { SSL_CERT_FILE="$WORK/caddy-root.crt" python3 "$ROOT/Crowd-density_Heatmap/ieee_csv_logger.py" --run-once \
+  --api-url "$BASE_URL/api/v1" --camera-id cam-1 --lat -37.72 --lon 145.05 --location "Release check" "$@" 2>/dev/null; }
+log_csv --output "$WORK/export.csv" --auth "operator:scratch-camera-admin-$$" >/dev/null
+log_csv --output "$WORK/export.csv" >/dev/null
+# Signed in: the engine answers (no camera runs here, so no count). Without the login: refused, never a 0.
+python3 - "$WORK/export.csv" <<'PY' | tee "$OUT/csv-export.txt"
+import csv, sys
+rows = list(csv.DictReader(open(sys.argv[1])))
+assert [r["Count_Status"] for r in rows] == ["camera_not_running", "unauthorized"], rows
+assert all(r["People_Count"] == "" and r["Exported_At"] and r["Location_Source"] == "surveyed" for r in rows), rows
+print("csv export: signed-in and refused rows written as expected:", [r["Count_Status"] for r in rows])
+PY
+
 echo "== browsers"
 (cd "$ROOT/e2e" && REPORT_DIR="$OUT/playwright-report" npx playwright test ${PLAYWRIGHT_ARGS:-})
 
