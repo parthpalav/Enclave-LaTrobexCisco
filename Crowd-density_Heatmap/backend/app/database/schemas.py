@@ -108,6 +108,8 @@ class HeatmapOut(BaseModel):
     image: str = Field(..., description="Base64 JPEG data-URI of the heatmap overlay.")
     people_count: int
     max_density: float
+    # camera:generation:seq of the frame the image and the numbers both come from.
+    observation_key: str | None = None
 
 
 class HealthOut(BaseModel):

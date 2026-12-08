@@ -351,6 +351,15 @@ class CameraPipeline:
             "stale": status["state"] != "streaming",
         }
 
+    def latest_frame(self) -> tuple[dict | None, bytes | None, bytes | None]:
+        """Analytics, overlay and raw preview of one processed frame, read together.
+
+        Reading them one by one could pair a count with the next frame's picture.
+        """
+        with self._lock:
+            latest = dict(self._latest) if self._latest else None
+            return latest, self._overlay_jpeg, self._raw_jpeg
+
     def latest_overlay_jpeg(self) -> bytes | None:
         with self._lock:
             return self._overlay_jpeg

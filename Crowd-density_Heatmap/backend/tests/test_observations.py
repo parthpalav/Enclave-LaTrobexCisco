@@ -252,3 +252,39 @@ async def test_retention_deletes_old_history_but_never_an_open_episode(db):
     assert await storage.purge_history() >= 2
     samples, alerts = await _rows(cam)
     assert samples == [] and len(alerts) == 1 and alerts[0].cleared_at is None
+
+
+@pytest.mark.asyncio
+async def test_heatmap_count_and_picture_come_from_the_same_frame():
+    import threading
+    import time
+
+    from fastapi import HTTPException
+
+    from app.api.stream import latest_heatmap
+    from app.services.stream_service import CameraPipeline
+
+    p = CameraPipeline.__new__(CameraPipeline)
+    p.settings = Settings()
+    p.camera_id = "cam-obs"
+    p._lock = threading.Lock()
+    p._thread = type("T", (), {"is_alive": lambda self: True})()
+    now = time.time()
+    p._started_at, p._last_capture_at, p._last_processed_at, p._last_error = now, now, now, None
+    p.source_kind, p._connected, p._fps, p._last_frame_at = "device", True, 5.0, now
+    p.detector = type("D", (), {"model_name": "stub"})()
+    p._latest = {"camera_id": "cam-obs", "timestamp": now, "people_count": 7, "max_density": 0.4,
+                 "observation_key": "cam-obs:g:41"}
+    p._overlay_jpeg, p._raw_jpeg = b"overlay-41", b"raw-41"
+
+    latest, overlay, raw = p.latest_frame()
+    assert (latest["observation_key"], overlay, raw) == ("cam-obs:g:41", b"overlay-41", b"raw-41")
+
+    manager = type("M", (), {"get_optional": lambda self, cam: p})()
+    out = await latest_heatmap(camera_id="cam-obs", manager=manager)
+    assert out.observation_key == "cam-obs:g:41" and out.people_count == 7
+
+    p._last_capture_at = now - 60  # capture stalled: the last picture is not served as current
+    with pytest.raises(HTTPException) as stale:
+        await latest_heatmap(camera_id="cam-obs", manager=manager)
+    assert stale.value.status_code == 409 and "capture_lost" in stale.value.detail
