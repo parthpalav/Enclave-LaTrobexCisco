@@ -1,15 +1,21 @@
 #!/usr/bin/env node
 // Restores a backup made by scripts/backup.js into a stopped relay's data folder.
-// Refuses: a running relay on the folder, a manifest it does not know, a missing, changed or extra file,
-// a backup for another venue, and a backup older than the state already there (unless --allow-older).
+// Refuses: a running relay or restore on the folder, a manifest it does not know, a missing, changed or extra
+// file, a backup for another venue, and a backup older than the state already there (unless --allow-older).
+// Holds the data lock for the whole restore. Before it moves anything it writes restore-in-progress.json; a relay
+// will not start while that marker exists, and --recover finishes or undoes the interrupted switch.
+// Sign-outs are merged (a sign-out made after the backup stays signed out) and the current enrolled-screen
+// sessions are kept, so a rollback never brings back a session someone ended.
 // The files it replaces are kept in <dataDir>/pre-restore-<time>/.
 // Usage: node scripts/restore.js <backupDir> [dataDir=server/data] [--venue id] [--allow-older]
+//        node scripts/restore.js --recover [dataDir]
 const fs = require('fs');
 const path = require('path');
 const { sha256, PATTERN, FORMAT } = require('./backup');
-const { lockHolder } = require('../lib/dataLock');
+const { holdDataLock } = require('../lib/dataLock');
 
 const STATE = /^incidents-(.+)\.json$/;
+const MARKER = 'restore-in-progress.json';
 
 /** Reads and checks a backup. Returns the manifest and file bytes, or throws saying what is wrong. */
 function verifyBackup(backupDir) {
@@ -47,80 +53,175 @@ function verifyBackup(backupDir) {
   return { manifest, data, stateName: states[0] };
 }
 
-function restore(backupDir, dataDir, { venue = null, allowOlder = false, now = new Date() } = {}) {
+const readJson = (file) => {
+  try {
+    return JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch {
+    return null;
+  }
+};
+
+function writeSynced(file, bytes, mode = 0o600) {
+  const fd = fs.openSync(file, 'w', mode);
+  try {
+    fs.writeSync(fd, bytes);
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function syncDir(dir) {
+  const fd = fs.openSync(dir, 'r');
+  try {
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+/** Security state is never rolled back: sign-outs are merged, and current screen sessions are kept. */
+function keepSecurityState(dataDir, data, venueId) {
+  const out = { ...data };
+  const revokedName = `revoked-sessions-${venueId}.json`;
+  const current = readJson(path.join(dataDir, revokedName));
+  if (current) out[revokedName] = Buffer.from(JSON.stringify({ ...(data[revokedName] ? JSON.parse(data[revokedName]) : {}), ...current }));
+  const displaysName = `displays-${venueId}.json`;
+  if (readJson(path.join(dataDir, displaysName))) out[displaysName] = fs.readFileSync(path.join(dataDir, displaysName));
+  return out;
+}
+
+/**
+ * Puts the staged files in place (state last), checks every one, then removes the marker.
+ * If the staged copy is incomplete it puts the old files back instead. Safe to run again after a crash at any step.
+ */
+function activate(dataDir, marker) {
+  const staging = path.join(dataDir, marker.staging);
+  const kept = path.join(dataDir, marker.kept);
+  const names = Object.keys(marker.files);
+  const order = [...names.filter((n) => n !== marker.stateName), marker.stateName];
+  for (const name of order) {
+    if (fs.existsSync(path.join(staging, name))) fs.renameSync(path.join(staging, name), path.join(dataDir, name));
+  }
+  const ok = names.every((name) => {
+    try {
+      return sha256(fs.readFileSync(path.join(dataDir, name))) === marker.files[name];
+    } catch {
+      return false;
+    }
+  });
+  if (ok) {
+    syncDir(dataDir);
+    fs.rmSync(staging, { recursive: true, force: true });
+    fs.rmSync(path.join(dataDir, MARKER), { force: true });
+    syncDir(dataDir);
+    return { rolledBack: false };
+  }
+  // The new copy cannot be completed: return to exactly the old files.
+  const old = fs.existsSync(kept) ? fs.readdirSync(kept) : [];
+  for (const name of names) if (old.includes(name)) fs.rmSync(path.join(dataDir, name), { force: true });
+  for (const name of old) fs.renameSync(path.join(kept, name), path.join(dataDir, name));
+  syncDir(dataDir);
+  fs.rmSync(staging, { recursive: true, force: true });
+  fs.rmSync(path.join(dataDir, MARKER), { force: true });
+  syncDir(dataDir);
+  return { rolledBack: true };
+}
+
+function lockOrExplain(dataDir) {
+  try {
+    return holdDataLock(dataDir, { onLost: () => {} });
+  } catch (err) {
+    throw new Error(`a relay is still using ${dataDir}; stop it first (${err.message})`);
+  }
+}
+
+function restore(backupDir, dataDir, { venue = null, allowOlder = false, now = new Date(), hooks = {} } = {}) {
   const { manifest, data, stateName } = verifyBackup(backupDir);
   if (venue && venue !== manifest.venueId) throw new Error(`backup is for venue ${manifest.venueId}, not ${venue}`);
   fs.mkdirSync(dataDir, { recursive: true });
-  const holder = lockHolder(dataDir);
-  if (holder) throw new Error(`a relay is still using ${dataDir} (pid ${holder.pid} on ${holder.host}); stop it first`);
-
-  const currentFile = path.join(dataDir, stateName);
-  let currentRevision = null;
-  if (fs.existsSync(currentFile)) {
-    try {
-      currentRevision = JSON.parse(fs.readFileSync(currentFile, 'utf8')).revision || 0;
-    } catch {
-      currentRevision = null; // a damaged state file is the usual reason to restore
-    }
-  }
-  if (currentRevision !== null && currentRevision > manifest.revision && !allowOlder) {
-    throw new Error(`backup is at revision ${manifest.revision} but ${dataDir} is at ${currentRevision}; pass --allow-older to go back`);
-  }
-
-  const stamp = now.toISOString().replace(/[:.]/g, '-');
-  const staging = path.join(dataDir, `.restore-${stamp}`);
-  fs.mkdirSync(staging, { mode: 0o700 });
-  for (const [name, bytes] of Object.entries(data)) {
-    const target = path.join(staging, name);
-    const fd = fs.openSync(target, 'w', manifest.files[name].mode || 0o600);
-    try {
-      fs.writeSync(fd, bytes);
-      fs.fsyncSync(fd);
-    } finally {
-      fs.closeSync(fd);
-    }
-    if (sha256(fs.readFileSync(target)) !== manifest.files[name].sha256) throw new Error(`staged ${name} does not match`);
-  }
-
-  const kept = path.join(dataDir, `pre-restore-${stamp}`);
-  const old = fs.readdirSync(dataDir).filter((f) => PATTERN.test(f));
-  if (old.length) {
-    fs.mkdirSync(kept, { mode: 0o700 });
-    for (const name of old) fs.renameSync(path.join(dataDir, name), path.join(kept, name));
-  }
-  // State last: until it lands, a relay started by mistake sees no state rather than a mix.
-  for (const name of [...Object.keys(data).filter((n) => n !== stateName), stateName]) {
-    fs.renameSync(path.join(staging, name), path.join(dataDir, name));
-  }
-  const dirFd = fs.openSync(dataDir, 'r');
+  const lock = lockOrExplain(dataDir);
   try {
-    fs.fsyncSync(dirFd);
+    if (fs.existsSync(path.join(dataDir, MARKER))) {
+      throw new Error(`an earlier restore into ${dataDir} was interrupted; run "node scripts/restore.js --recover ${dataDir}" first`);
+    }
+    const current = readJson(path.join(dataDir, stateName));
+    const currentRevision = current ? current.revision || 0 : null; // a damaged state file is the usual reason to restore
+    if (currentRevision !== null && currentRevision > manifest.revision && !allowOlder) {
+      throw new Error(`backup is at revision ${manifest.revision} but ${dataDir} is at ${currentRevision}; pass --allow-older to go back`);
+    }
+
+    const final = keepSecurityState(dataDir, data, manifest.venueId);
+    const stamp = now.toISOString().replace(/[:.]/g, '-');
+    const marker = { stamp, staging: `.restore-${stamp}`, kept: `pre-restore-${stamp}`, stateName, revision: manifest.revision, files: {} };
+    const staging = path.join(dataDir, marker.staging);
+    fs.rmSync(staging, { recursive: true, force: true }); // left by a restore that stopped before switching anything
+    fs.mkdirSync(staging, { mode: 0o700 });
+    for (const [name, bytes] of Object.entries(final)) {
+      writeSynced(path.join(staging, name), bytes, manifest.files[name]?.mode || 0o600);
+      marker.files[name] = sha256(bytes);
+      if (sha256(fs.readFileSync(path.join(staging, name))) !== marker.files[name]) throw new Error(`staged ${name} does not match`);
+    }
+    syncDir(staging);
+    writeSynced(path.join(dataDir, MARKER), Buffer.from(JSON.stringify(marker, null, 2)));
+    syncDir(dataDir);
+
+    const kept = path.join(dataDir, marker.kept);
+    const old = fs.readdirSync(dataDir).filter((f) => PATTERN.test(f));
+    fs.mkdirSync(kept, { recursive: true, mode: 0o700 });
+    for (const name of old) {
+      hooks.beforeMove?.(name);
+      fs.renameSync(path.join(dataDir, name), path.join(kept, name));
+    }
+    syncDir(dataDir);
+    hooks.beforeActivate?.();
+    const { rolledBack } = activate(dataDir, marker);
+    if (rolledBack) throw new Error('the staged copy could not be put in place; the previous files were put back');
+    return { revision: manifest.revision, venueId: manifest.venueId, files: Object.keys(final), kept: old.length ? kept : null };
   } finally {
-    fs.closeSync(dirFd);
+    lock.release();
   }
-  fs.rmSync(staging, { recursive: true, force: true });
-  return { revision: manifest.revision, venueId: manifest.venueId, files: Object.keys(data), kept: old.length ? kept : null };
+}
+
+/** Finishes or undoes a restore that was interrupted after it wrote its marker. */
+function recover(dataDir) {
+  const marker = readJson(path.join(dataDir, MARKER));
+  if (!marker) return { recovered: false };
+  const lock = lockOrExplain(dataDir);
+  try {
+    return { recovered: true, ...activate(dataDir, marker) };
+  } finally {
+    lock.release();
+  }
 }
 
 if (require.main === module) {
   const allowOlder = process.argv.includes('--allow-older');
-  const args = process.argv.slice(2).filter((a) => a !== '--allow-older');
+  const recovering = process.argv.includes('--recover');
+  const args = process.argv.slice(2).filter((a) => a !== '--allow-older' && a !== '--recover');
   const venueAt = args.indexOf('--venue');
   const venue = venueAt >= 0 ? args.splice(venueAt, 2)[1] : null;
-  const [backupDir, dataDir = path.join(__dirname, '..', 'data')] = args;
-  if (!backupDir) {
-    console.error('Usage: node scripts/restore.js <backupDir> [dataDir] [--venue id] [--allow-older]');
-    process.exit(1);
-  }
+  const defaultData = path.join(__dirname, '..', 'data');
   const started = Date.now();
   try {
-    const out = restore(backupDir, dataDir, { venue, allowOlder });
-    console.log(`Restored ${out.files.length} files for ${out.venueId} at revision ${out.revision} in ${Date.now() - started} ms`);
-    if (out.kept) console.log(`Replaced files kept in ${out.kept}`);
+    if (recovering) {
+      const dataDir = args[0] || defaultData;
+      const out = recover(dataDir);
+      console.log(!out.recovered ? `No interrupted restore in ${dataDir}` : out.rolledBack ? 'Interrupted restore undone: the previous files are back' : 'Interrupted restore completed');
+    } else {
+      const [backupDir, dataDir = defaultData] = args;
+      if (!backupDir) {
+        console.error('Usage: node scripts/restore.js <backupDir> [dataDir] [--venue id] [--allow-older] | --recover [dataDir]');
+        process.exit(1);
+      }
+      const out = restore(backupDir, dataDir, { venue, allowOlder });
+      console.log(`Restored ${out.files.length} files for ${out.venueId} at revision ${out.revision} in ${Date.now() - started} ms`);
+      if (out.kept) console.log(`Replaced files kept in ${out.kept}`);
+    }
   } catch (err) {
     console.error(`Restore refused: ${err.message}`);
     process.exit(1);
   }
 }
 
-module.exports = { restore, verifyBackup };
+module.exports = { restore, recover, verifyBackup, MARKER };

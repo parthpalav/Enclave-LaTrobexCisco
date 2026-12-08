@@ -69,7 +69,14 @@ Restore checks the whole backup before it changes anything. It refuses in these 
 
 The files it replaces go to `/data/pre-restore-<time>/`.
 
-Only one relay can use a data folder. The relay takes `relay.lock` at start and refreshes it every 5 seconds. A second relay on the same folder exits with "Another relay is using…".
+Restore holds the data lock for the whole run, so a relay cannot start in the middle. Before it moves anything, it writes `/data/restore-in-progress.json`. If the restore is interrupted (crash, power loss, I/O error), the relay refuses to start and names the fix. To recover:
+- `dc run --rm --no-deps relay node scripts/restore.js --recover /data`
+- This completes the switch when the staged copy is intact. Otherwise it puts the previous files back exactly.
+- Then `dc start relay`.
+
+Restore never undoes security state. Sign-outs in `/data` are merged into the restored list. The current enrolled-screen sessions are kept, so a screen revoked after the backup stays revoked. After a rollback (`--allow-older`), rotate `CROWDSHIELD_SECRET` if you need every operator session issued since the backup to end.
+
+Only one relay or restore can use a data folder. Each takes `relay.lock` exclusively at start; the relay refreshes it every 5 seconds. A second relay on the same folder exits with "Another relay or restore is using…". A stale lock is replaced only under a separate `relay.lock.takeover` guard, so two relays starting at once cannot both run. A relay that finds its lock taken by someone else stops.
 
 Measured 2026-12-08 on a laptop SSD with a scratch deployment: a backup taken while drill commands were landing restored into a new, empty data folder. The restore itself took 48 ms. A healthy relay was serving the restored incident 135 ms after the restore began. No revisions were lost against the source at the moment it stopped. The data you can lose is everything after the last backup, so take backups before and after drills. The recovery time is dominated by `dc stop` and `dc start`, and by the 15 s lock wait after a crash.
 

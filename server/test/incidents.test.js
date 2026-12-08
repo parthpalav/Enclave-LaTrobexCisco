@@ -947,3 +947,159 @@ test('the relay sets the all-clear deadline at clear, from the venue time', asyn
   const { incident } = await emitAck(op, 'incident:clear', { incidentId: raised.id });
   assert.equal(Date.parse(incident.allClearUntil) - Date.parse(incident.clearedAt), require("./helpers").venue.allClearSeconds * 1000);
 });
+
+test('a restore interrupted at any switch step recovers to the complete old or new state, never an empty one', async (t) => {
+  const os = require('os');
+  const path = require('path');
+  const { backup } = require('../scripts/backup');
+  const { restore, recover, MARKER } = require('../scripts/restore');
+  const relay = await startRelay();
+  t.after(relay.close);
+  const op = await relay.operator();
+  const raised = (await emitAck(op, 'incident:raise', { hazard: 'EARTHQUAKE', mode: 'drill' })).incident;
+  const out = backup(relay.dir, fs.mkdtempSync(path.join(os.tmpdir(), 'backup-')));
+  await emitAck(op, 'incident:phase', { incidentId: raised.id, phase: 'evacuate' }); // the folder moves past the backup
+  const oldSnapshot = relay.store.snapshot();
+  const newDrill = JSON.parse(fs.readFileSync(path.join(out.dest, path.basename(relay.store.stateFile)))).current.drill;
+
+  const copyOfLive = () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'live-'));
+    fs.cpSync(relay.dir, dir, { recursive: true });
+    return dir;
+  };
+  const boom = () => {
+    throw new Error('injected crash');
+  };
+  const reopen = (dir) => new (require('../lib/incidentStore').IncidentStore)({ dir, venueId: relay.store.venueId }).snapshot();
+
+  // 1. Crash while moving the old files aside (one moved, the rest not).
+  let moved = 0;
+  const a = copyOfLive();
+  assert.throws(() => restore(out.dest, a, { allowOlder: true, hooks: { beforeMove: () => { if ((moved += 1) === 2) boom(); } } }), /injected/);
+  assert.ok(fs.existsSync(path.join(a, MARKER)), 'the marker stops a relay starting on a half-switched folder');
+  assert.deepEqual(recover(a), { recovered: true, rolledBack: false });
+  assert.deepEqual(reopen(a).drill, newDrill);
+  assert.ok(!fs.existsSync(path.join(a, MARKER)));
+
+  // 2. Crash after everything moved aside, before anything was put in place: the reviewer's empty-store case.
+  const b = copyOfLive();
+  assert.throws(() => restore(out.dest, b, { allowOlder: true, hooks: { beforeActivate: boom } }), /injected/);
+  assert.equal(fs.existsSync(path.join(b, path.basename(relay.store.stateFile))), false);
+  recover(b);
+  assert.deepEqual(reopen(b).drill, newDrill);
+
+  // 3. The staged copy is lost before the switch: recovery puts the old files back exactly.
+  const c = copyOfLive();
+  assert.throws(() => restore(out.dest, c, { allowOlder: true, hooks: { beforeActivate: () => {
+    const marker = JSON.parse(fs.readFileSync(path.join(c, MARKER)));
+    fs.rmSync(path.join(c, marker.staging), { recursive: true });
+    boom();
+  } } }), /injected/);
+  assert.deepEqual(recover(c), { recovered: true, rolledBack: true });
+  assert.deepEqual(reopen(c), oldSnapshot);
+
+  // 4. The state file cannot be installed (I/O error during the switch): the restore itself rolls back.
+  const d = copyOfLive();
+  const rename = fs.renameSync;
+  const fail = t.mock.method(fs, 'renameSync', (from, to) => {
+    if (String(from).includes('.restore-') && String(to).endsWith(path.basename(relay.store.stateFile))) throw new Error('EIO');
+    return rename(from, to);
+  });
+  assert.throws(() => restore(out.dest, d, { allowOlder: true }), /EIO/);
+  fail.mock.restore();
+  assert.ok(fs.existsSync(path.join(d, MARKER)));
+  recover(d); // the staged state file is still there, so recovery completes the switch
+  assert.deepEqual(reopen(d).drill, newDrill);
+});
+
+test('a relay will not start on a folder with an interrupted restore', async () => {
+  const os = require('os');
+  const path = require('path');
+  const { spawnSync } = require('child_process');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'marker-'));
+  fs.writeFileSync(path.join(dir, 'restore-in-progress.json'), '{}');
+  const run = spawnSync(process.execPath, ['server.js'], {
+    cwd: path.join(__dirname, '..'),
+    env: { ...process.env, DATA_DIR: dir, PORT: '0', LIVE_ALERTS: 'disabled', OPERATOR_PASSWORD: 'x', CROWDSHIELD_SECRET: 'y' },
+    encoding: 'utf8',
+    timeout: 10000,
+  });
+  assert.equal(run.status, 1);
+  assert.match(run.stderr, /--recover/);
+  assert.ok(!fs.existsSync(path.join(dir, 'relay.lock')), 'the refused relay released its lock');
+});
+
+test('eight processes racing for one stale lock: exactly one wins', async () => {
+  const os = require('os');
+  const path = require('path');
+  const { spawn } = require('child_process');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'race-'));
+  for (let round = 0; round < 5; round += 1) {
+    const old = new Date(Date.now() - 60000);
+    fs.writeFileSync(path.join(dir, 'relay.lock'), JSON.stringify({ pid: 1, host: 'gone-host' }));
+    fs.utimesSync(path.join(dir, 'relay.lock'), old, old);
+    const go = Date.now() + 700; // every child spins until the same instant, so they really race
+    const child = `const { holdDataLock } = require(${JSON.stringify(path.join(__dirname, '..', 'lib', 'dataLock'))});
+      while (Date.now() < ${go}) {}
+      try { holdDataLock(${JSON.stringify(dir)}); console.log('won'); setTimeout(() => process.exit(0), 600); }
+      catch (e) { console.log('lost'); }`;
+    const results = await Promise.all(Array.from({ length: 8 }, () => new Promise((resolve) => {
+      const p = spawn(process.execPath, ['-e', child]);
+      let out = '';
+      p.stdout.on('data', (d) => { out += d; });
+      p.on('exit', () => resolve(out.trim()));
+    })));
+    assert.equal(results.filter((r) => r === 'won').length, 1, `round ${round}: ${results}`);
+  }
+});
+
+test('a rollback restore never undoes a sign-out or a screen revoke made after the backup', async (t) => {
+  const os = require('os');
+  const path = require('path');
+  const { backup } = require('../scripts/backup');
+  const { restore } = require('../scripts/restore');
+  const relay = await startRelay({ managedDisplays: [{ id: 'lobby-1', audience: 'drill' }] });
+  t.after(relay.close);
+  await relay.enrollDisplay('lobby-1');
+  const op = await relay.operator();
+  await emitAck(op, 'incident:raise', { hazard: 'FIRE', mode: 'drill' });
+  const venueId = relay.store.venueId;
+  fs.writeFileSync(path.join(relay.dir, `revoked-sessions-${venueId}.json`), JSON.stringify({ before: Date.now() + 1e6 }));
+  const out = backup(relay.dir, fs.mkdtempSync(path.join(os.tmpdir(), 'backup-')));
+
+  fs.writeFileSync(path.join(relay.dir, `revoked-sessions-${venueId}.json`), JSON.stringify({ before: Date.now() + 1e6, after: Date.now() + 1e6 }));
+  relay.registry.revoke('lobby-1');
+  await emitAck(op, 'incident:clear', { incidentId: relay.store.current('drill').id });
+  const live = fs.mkdtempSync(path.join(os.tmpdir(), 'live-'));
+  fs.cpSync(relay.dir, live, { recursive: true });
+
+  restore(out.dest, live, { allowOlder: true });
+  const revoked = JSON.parse(fs.readFileSync(path.join(live, `revoked-sessions-${venueId}.json`)));
+  assert.deepEqual(Object.keys(revoked).sort(), ['after', 'before']);
+  const displays = JSON.parse(fs.readFileSync(path.join(live, `displays-${venueId}.json`)));
+  assert.equal(displays['lobby-1'], undefined, 'the revoked screen session stays revoked');
+  assert.equal(JSON.parse(fs.readFileSync(path.join(live, path.basename(relay.store.stateFile)))).revision, out.manifest.revision);
+});
+
+test('a sign-out written during a backup is fenced like an incident commit', async (t) => {
+  const os = require('os');
+  const path = require('path');
+  const { backup } = require('../scripts/backup');
+  const relay = await startRelay();
+  t.after(relay.close);
+  const op = await relay.operator();
+  await emitAck(op, 'incident:raise', { hazard: 'FIRE', mode: 'drill' });
+  const revokedFile = path.join(relay.dir, `revoked-sessions-${relay.store.venueId}.json`);
+  fs.writeFileSync(revokedFile, JSON.stringify({ a: 1 }));
+  let wrote = false;
+  const readFile = (file) => {
+    const bytes = fs.readFileSync(file);
+    if (!wrote && file === revokedFile) {
+      wrote = true;
+      fs.writeFileSync(revokedFile, JSON.stringify({ a: 1, b: 2 })); // lands after the first pass read it
+    }
+    return bytes;
+  };
+  const out = backup(relay.dir, fs.mkdtempSync(path.join(os.tmpdir(), 'backup-')), { readFile });
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(out.dest, path.basename(revokedFile)))), { a: 1, b: 2 });
+});

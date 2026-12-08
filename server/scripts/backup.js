@@ -30,18 +30,21 @@ function auditRevision(text) {
   return max;
 }
 
-/** One coherent read of every relay file, or null if a commit landed while reading. */
+/**
+ * One coherent read of every relay file, or null if any write landed while reading.
+ * Every file is read twice; the copy counts only if both passes match, which also fences
+ * sign-outs and screen enrollments, not just incident commits.
+ */
 function readCheckpoint(dataDir, readFile) {
   const names = fs.readdirSync(dataDir).filter((f) => PATTERN.test(f)).sort();
   const states = names.filter((f) => STATE.test(f));
   if (states.length !== 1) throw new Error(`expected one incidents-<venue>.json in ${dataDir}, found ${states.length}`);
   const stateName = states[0];
-  const before = readFile(path.join(dataDir, stateName));
-  const data = {};
-  for (const name of names) if (name !== stateName) data[name] = readFile(path.join(dataDir, name));
-  const after = readFile(path.join(dataDir, stateName));
-  if (!before.equals(after)) return null;
-  data[stateName] = after;
+  const read = () => Object.fromEntries(names.map((name) => [name, readFile(path.join(dataDir, name))]));
+  const data = read();
+  const again = read();
+  if (names.some((name) => !data[name].equals(again[name]))) return null;
+  const after = data[stateName];
 
   const state = JSON.parse(after); // a state file that does not parse is not a backup
   for (const name of names) if (name.endsWith('.json')) JSON.parse(data[name]);

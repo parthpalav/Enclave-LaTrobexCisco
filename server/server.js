@@ -45,6 +45,10 @@ require('fs').mkdirSync(dataDir, { recursive: true });
 // One relay per data folder: a second one (or a restore) would write over the first.
 try {
   require('./lib/dataLock').holdDataLock(dataDir);
+  // An interrupted restore leaves a marker; starting now could show an empty or mixed state.
+  if (require('fs').existsSync(path.join(dataDir, 'restore-in-progress.json'))) {
+    throw new Error(`A restore into ${dataDir} was interrupted. Run "node scripts/restore.js --recover ${dataDir}" before starting the relay.`);
+  }
 } catch (err) {
   console.error(err.message);
   process.exit(1);
