@@ -46,7 +46,7 @@ export interface CameraStatus {
   fps: number;
   people_count: number;
   last_frame_at?: number | null;
-  state?: "starting" | "streaming" | "capture_lost" | "inference_failed" | "source_unavailable" | "stopped" | "disabled";
+  state?: "starting" | "streaming" | "capture_lost" | "inference_failed" | "inference_stalled" | "source_unavailable" | "stopped" | "disabled";
   source_kind?: "device" | "network" | "file";
   model?: string | null;
   last_error?: string | null;

@@ -1,18 +1,13 @@
 """Persistent camera-to-floor homography projection."""
 
-import json
-import os
 from typing import Dict, List, Optional, Tuple
 
 import cv2
 import numpy as np
 
+from state_store import read_json, state_file, write_json
 
-CALIBRATION_FILE = os.path.join(
-    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-    "data",
-    "camera_calibrations.json",
-)
+CALIBRATION_FILE = state_file("camera_calibrations.json")
 
 
 class HomographyCalibrator:
@@ -25,13 +20,13 @@ class HomographyCalibrator:
         self.load_calibrations()
 
     def load_calibrations(self) -> None:
-        if not os.path.exists(self.filepath):
+        saved = read_json(self.filepath, lambda d: isinstance(d, dict) and all(isinstance(v, dict) for v in d.values()))
+        if saved is None:
             return
         try:
-            with open(self.filepath, "r", encoding="utf-8") as handle:
-                self.calibrations = json.load(handle)
+            self.calibrations = saved
             self.recompute_all_matrices()
-        except (OSError, ValueError, TypeError) as exc:
+        except (ValueError, TypeError) as exc:
             print(f"[Homography] Warning: failed to load calibrations: {exc}")
             self.calibrations = {}
             self.matrices = {}
@@ -47,10 +42,8 @@ class HomographyCalibrator:
                     self.matrices[camera_id] = matrix
 
     def save_to_disk(self) -> None:
-        os.makedirs(os.path.dirname(self.filepath), exist_ok=True)
         try:
-            with open(self.filepath, "w", encoding="utf-8") as handle:
-                json.dump(self.calibrations, handle, indent=2)
+            write_json(self.filepath, self.calibrations)
         except OSError as exc:
             print(f"[Homography] Warning: failed to save calibrations: {exc}")
 

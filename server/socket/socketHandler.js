@@ -1,10 +1,27 @@
-const { HAZARDS, buildMessage, publicVenue } = require('../lib/venue');
+const fs = require('fs');
+const path = require('path');
+const { HAZARDS, buildPhaseMessages, publicVenue } = require('../lib/venue');
 const { MODES, CommandError } = require('../lib/incidentStore');
 const { publicCrowd } = require('../lib/crowdState');
 
 const CLIENT_TYPES = ['attendee', 'billboard'];
 const SOURCES = ['manual', 'seismos-drill'];
-const RECEIPT_STAGES = ['received', 'rendered'];
+// received: the page got it. rendered: the app drew it. visible: drawn while the page was in view.
+// None of these is a person acknowledging it; the relay does not collect that.
+const RECEIPT_STAGES = { received: 'receivedAt', rendered: 'renderedAt', visible: 'visibleAt' };
+const MAX_REVISIONS_KEPT = 20;
+// Raise, phase and clear must arrive as { v, requestId, issuedAt, ...args }. A client that sends another
+// version (or none: dashboards from before the contract) is told to reload instead of being guessed at.
+const COMMAND_VERSION = 1;
+const REQUEST_ID = /^[A-Za-z0-9_-]{1,80}$/;
+
+function readEnvelope(data) {
+  if (data.v !== COMMAND_VERSION) return { error: 'unsupported_client' };
+  if (typeof data.requestId !== 'string' || !REQUEST_ID.test(data.requestId) || !Number.isFinite(data.issuedAt)) {
+    return { error: 'invalid_request' };
+  }
+  return { requestId: data.requestId, issuedAt: data.issuedAt };
+}
 
 const reply = (ack, body) => {
   if (typeof ack === 'function') ack(body);
@@ -15,27 +32,78 @@ const reply = (ack, body) => {
  *  - operator: authenticated with a signed token, may raise and clear incidents, sees the device roster.
  *  - display: anonymous and read-only. Joins either the live or the drill audience.
  */
-/** Parses MANAGED_DISPLAYS ("lobby-1:key,gate-2:key") into enrolled screens. */
+/**
+ * Parses MANAGED_DISPLAYS ("lobby-1,gate-2:drill") into the roster of enrolled screens.
+ * ":drill" puts a screen on the drill roster; otherwise it is on the live roster.
+ * Screens get their credentials by one-time enrollment from the dashboard, never from this setting.
+ */
 function parseManagedDisplays(value) {
   if (!value) return [];
-  return value.split(',').map((pair) => {
-    const i = pair.indexOf(':');
-    if (i < 1) throw new Error('MANAGED_DISPLAYS must look like id:key,id:key');
-    return { id: pair.slice(0, i).trim(), key: pair.slice(i + 1) };
+  const ids = new Set();
+  return value.split(',').map((entry) => {
+    const [id, audience = 'live', ...rest] = entry.trim().split(':');
+    if (!/^[A-Za-z0-9._-]{1,64}$/.test(id) || !['live', 'drill'].includes(audience) || rest.length) {
+      throw new Error('MANAGED_DISPLAYS must look like lobby-1,gate-2:drill. Keys are no longer set here: enroll each screen from the dashboard.');
+    }
+    if (ids.has(id)) throw new Error(`MANAGED_DISPLAYS lists ${id} twice`);
+    ids.add(id);
+    return { id, audience };
   });
 }
 
-function initSocketHandler(io, { auth, store, venue, logger, crowd, liveEnabled = false, managedDisplays = [] }) {
-  // incidentId -> { revision, byDevice: Map(deviceId -> receipt) }. Only current incidents are kept.
-  // shortcut: receipts live in memory; screens re-acknowledge on reconnect, so counts rebuild after a restart.
+function loadReceipts(file) {
   const receipts = new Map();
+  let saved = {};
+  try {
+    saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch {
+    // none yet, or unreadable: start empty rather than refuse to start
+  }
+  for (const [id, byRev] of Object.entries(saved)) {
+    receipts.set(id, new Map(Object.entries(byRev).map(([rev, byDevice]) => [Number(rev), new Map(Object.entries(byDevice))])));
+  }
+  return receipts;
+}
+
+function initSocketHandler(io, { auth, store, venue, logger, crowd, liveEnabled = false, registry }) {
+  const managedDisplays = registry.displays;
+  // incidentId -> Map(revision -> Map(deviceId -> receipt)), for current incidents only.
+  // Enrolled-screen receipts are saved next to the incident state, so a restart never turns a screen that
+  // drew an alert into "missing". Anonymous browser counts stay in memory: they are tallies, not a roster.
+  const receiptsFile = path.join(path.dirname(store.stateFile), `receipts-${venue.id}.json`);
+  const receipts = loadReceipts(receiptsFile);
+  const startedAt = new Date().toISOString();
+  function saveReceipts() {
+    const out = {};
+    for (const [id, byRevision] of receipts) {
+      for (const [rev, byDevice] of byRevision) {
+        for (const [deviceId, entry] of byDevice) if (entry.managed) ((out[id] ||= {})[rev] ||= {})[deviceId] = entry;
+      }
+    }
+    const tmp = `${receiptsFile}.tmp`;
+    try {
+      const fd = fs.openSync(tmp, 'w', 0o600);
+      try {
+        fs.writeSync(fd, JSON.stringify(out));
+        fs.fsyncSync(fd);
+      } finally {
+        fs.closeSync(fd);
+      }
+      fs.renameSync(tmp, receiptsFile);
+    } catch (err) {
+      logger.warn('Could not save screen receipts', err.message); // the in-memory view is still right until a restart
+    }
+  }
 
   io.use((socket, next) => {
-    const { token, clientType, audience, deviceId, deviceKey } = socket.handshake.auth || {};
-    // An enrolled screen proves who it is; its id can not be borrowed by a browser tab.
-    const enrolled = managedDisplays.find((d) => d.id === deviceId);
-    if (enrolled && !(typeof deviceKey === 'string' && auth.safeEqual(deviceKey, enrolled.key))) {
-      return next(new Error('unauthorized'));
+    const { token, clientType, audience, deviceId, deviceSession } = socket.handshake.auth || {};
+    // A rostered screen proves its enrollment; its id can not be borrowed by a browser tab.
+    let enrolled = null;
+    if (registry.find(deviceId)) {
+      enrolled = registry.verify(deviceId, deviceSession);
+      if (!enrolled) return next(new Error('display_not_enrolled'));
+      // It stays on its roster's channel, so the expected count always matches who can receive.
+      if ((audience === 'drill' ? 'drill' : 'live') !== enrolled.audience) return next(new Error('wrong_audience'));
     }
     let claims = null;
     if (token) {
@@ -74,34 +142,96 @@ function initSocketHandler(io, { auth, store, venue, logger, crowd, liveEnabled 
     io.to('operators').emit('devices', list);
   }
 
-  function receiptsFor(incident) {
-    let entry = receipts.get(incident.id);
-    if (!entry || entry.revision !== incident.revision) {
-      entry = { revision: incident.revision, byDevice: new Map() };
-      receipts.set(incident.id, entry);
+  /** The receipts of one revision. The current revision's bucket is opened on demand; older ones only exist if they were opened while current. */
+  function revisionReceipts(incident, revision = incident.revision) {
+    // Archived incidents keep their screen receipts too, so their delivery can be reconstructed later.
+    const keptIds = new Set([...MODES.map((m) => store.current(m)).filter(Boolean).map((i) => i.id), ...store.archivedIds()]);
+    let pruned = false;
+    for (const id of receipts.keys()) if (!keptIds.has(id)) pruned = receipts.delete(id);
+    if (pruned) saveReceipts();
+    let byRevision = receipts.get(incident.id);
+    if (!byRevision) receipts.set(incident.id, (byRevision = new Map()));
+    if (!byRevision.has(revision) && revision === incident.revision) {
+      byRevision.set(revision, new Map());
+      if (byRevision.size > MAX_REVISIONS_KEPT) byRevision.delete(byRevision.keys().next().value);
     }
-    const currentIds = new Set(MODES.map((m) => store.current(m)).filter(Boolean).map((i) => i.id));
-    for (const id of receipts.keys()) if (!currentIds.has(id)) receipts.delete(id);
-    return entry;
+    return byRevision.get(revision) || null;
   }
 
-  function receiptSummary(incident) {
-    const { revision, byDevice } = receiptsFor(incident);
-    const summary = { incidentId: incident.id, revision, state: incident.state, received: 0, rendered: 0, byType: {} };
+  function revisionResult(incident, revision, byDevice) {
+    // received/rendered/visible/byType count anonymous browsers only; enrolled screens are reported under managed.
+    const result = { revision, received: 0, rendered: 0, visible: 0, byType: {} };
     for (const r of byDevice.values()) {
-      const t = (summary.byType[r.clientType] ||= { received: 0, rendered: 0 });
-      if (r.receivedAt) { summary.received += 1; t.received += 1; }
-      if (r.renderedAt) { summary.rendered += 1; t.rendered += 1; }
+      if (r.managed) continue;
+      const t = (result.byType[r.clientType] ||= { received: 0, rendered: 0, visible: 0 });
+      for (const stage of Object.keys(RECEIPT_STAGES)) {
+        if (r[RECEIPT_STAGES[stage]]) { result[stage] += 1; t[stage] += 1; }
+      }
     }
-    // Enrolled screens are a known denominator: live alerts expect all of them, drills those in the drill audience.
-    const expected = incident.mode === 'live'
-      ? managedDisplays.map((d) => d.id)
-      : displays().filter((s) => s.data.managed && s.data.audience === 'drill').map((s) => s.data.deviceId);
+    // The roster was fixed when the incident was raised, so an offline screen stays in the count as missing.
+    // Incidents saved before rosters were stored fall back to the live roster.
+    const expected = incident.expectedDevices || (incident.mode === 'live' ? managedDisplays.map((d) => d.id) : []);
     if (expected.length) {
-      const shown = expected.filter((id) => byDevice.get(id)?.renderedAt);
-      summary.managed = { expected: expected.length, rendered: shown.length, missing: expected.filter((id) => !shown.includes(id)) };
+      const has = (field) => expected.filter((id) => byDevice.get(id)?.[field]);
+      result.managed = {
+        expected: expected.length,
+        rendered: has('renderedAt').length,
+        visible: has('visibleAt').length,
+        missing: expected.filter((id) => !byDevice.get(id)?.renderedAt),
+        // Not connected right now. Separate from missing: a screen can have drawn the alert and gone offline since.
+        offline: expected.filter((id) => !displays().some((s) => s.data.managed && s.data.deviceId === id)),
+        // Drew this revision only after a newer one had replaced it.
+        late: has('late'),
+      };
     }
-    return summary;
+    return result;
+  }
+
+  /** Delivery for the current revision, plus every earlier revision of this incident still held. */
+  function receiptSummary(incident) {
+    const current = revisionReceipts(incident);
+    const byRevision = receipts.get(incident.id);
+    return {
+      incidentId: incident.id,
+      state: incident.state,
+      ...revisionResult(incident, incident.revision, current),
+      revisions: [...byRevision.keys()].sort((a, b) => a - b).map((rev) => revisionResult(incident, rev, byRevision.get(rev))),
+    };
+  }
+
+  /**
+   * Delivery evidence for any held incident, current or archived: per revision the counts, and per expected
+   * screen when it received, drew and showed each revision. Anonymous browser tallies are memory only, so
+   * after a restart only enrolled screens have evidence; heldRevisions says which revisions any is held for.
+   */
+  function deliveryFor(incident) {
+    const byRevision = receipts.get(incident.id) || new Map();
+    const held = [...byRevision.keys()].sort((a, b) => a - b);
+    const online = new Set(displays().filter((s) => s.data.managed).map((s) => s.data.deviceId));
+    return {
+      heldRevisions: held,
+      maxRevisionsHeld: MAX_REVISIONS_KEPT,
+      anonymousCountsSince: startedAt,
+      revisions: held.map((rev) => revisionResult(incident, rev, byRevision.get(rev))),
+      screens: (incident.expectedDevices || []).map((id) => {
+        const stages = {};
+        for (const rev of held) {
+          const r = byRevision.get(rev).get(id);
+          if (r) stages[rev] = { receivedAt: r.receivedAt || null, renderedAt: r.renderedAt || null, visibleAt: r.visibleAt || null, late: Boolean(r.late) };
+        }
+        const drawn = held.filter((rev) => stages[rev]?.renderedAt);
+        return { id, online: online.has(id), lastRenderedRevision: drawn.length ? drawn[drawn.length - 1] : null, everRendered: drawn.length > 0, byRevision: stages };
+      }),
+    };
+  }
+
+  function emitDisplays() {
+    io.to('operators').emit('managed-displays', registry.list());
+  }
+
+  /** Drops every socket of one enrolled screen, after its session was replaced or revoked. */
+  function disconnectDevice(deviceId) {
+    for (const s of displays()) if (s.data.managed && s.data.deviceId === deviceId) s.disconnect(true);
   }
 
   function broadcast(incident) {
@@ -125,8 +255,8 @@ function initSocketHandler(io, { auth, store, venue, logger, crowd, liveEnabled 
   /** Runs a store command and turns its outcome into an acknowledgement. Nothing is broadcast unless it committed. */
   function run(action, fn) {
     try {
-      const { incident, changed, superseded } = fn();
-      return { ok: true, changed, incident, ...(superseded ? { superseded: true } : {}) };
+      const { incident, changed, replayed, superseded } = fn();
+      return { ok: true, changed, incident, ...(replayed ? { replayed: true } : {}), ...(superseded ? { superseded: true } : {}) };
     } catch (err) {
       if (err instanceof CommandError) return { ok: false, error: err.code, ...(err.incident ? { incident: err.incident } : {}) };
       logger.alert(`Incident ${action} not saved`, err.message);
@@ -139,11 +269,13 @@ function initSocketHandler(io, { auth, store, venue, logger, crowd, liveEnabled 
     socket.join(role === 'operator' ? 'operators' : `audience:${audience}`);
     logger.info('Client connected', `${socket.id} ${role}/${clientType}${actor ? ` (${actor})` : ''} audience=${audience}`);
 
-    socket.emit('session', { role, clientType, audience, venue: publicVenue(venue, { liveEnabled }) });
+    // serverTime lets a dashboard stamp issuedAt on the relay's clock, whatever its own clock says.
+    socket.emit('session', { role, clientType, audience, venue: publicVenue(venue, { liveEnabled }), serverTime: Date.now(), commandVersion: COMMAND_VERSION });
     socket.emit('incident-snapshot', visibleIncidents(socket));
     if (crowd) socket.emit('crowd-state', role === 'display' && audience === 'live' ? publicCrowd(crowd.current()) : crowd.current());
     if (role === 'operator') {
       for (const incident of visibleIncidents(socket)) socket.emit('incident-receipts', receiptSummary(incident));
+      socket.emit('managed-displays', registry.list());
     }
     rosterUpdate();
 
@@ -164,6 +296,10 @@ function initSocketHandler(io, { auth, store, venue, logger, crowd, liveEnabled 
       socket.on('disconnect', () => clearTimeout(expiry));
     }
 
+    // Whoever may raise a live alert is who may move it on or end it: a person, never the shared drill password,
+    // whatever LIVE_ALERTS says now. A live incident saved earlier keeps that rule after a config change.
+    const liveNeedsName = (incidentId) => socket.data.shared && store.findById(incidentId)?.mode === 'live';
+
     socket.on('incident:raise', (data = {}, ack) => {
       if (role !== 'operator') return reply(ack, { ok: false, error: 'forbidden' });
       if (!sessionValid()) return reply(ack, { ok: false, error: 'session_expired' });
@@ -178,13 +314,25 @@ function initSocketHandler(io, { auth, store, venue, logger, crowd, liveEnabled 
       // A live alert must be traceable to a person, so the shared password can only run drills.
       if (mode === 'live' && socket.data.shared) return reply(ack, { ok: false, error: 'named_account_required' });
 
-      const requestId = typeof data.requestId === 'string' ? data.requestId.slice(0, 80) : null;
+      const envelope = readEnvelope(data);
+      if (envelope.error) return reply(ack, { ok: false, error: envelope.error });
+      const { requestId, issuedAt } = envelope;
       const replaces = typeof data.replaces === 'string' ? data.replaces : null;
       const result = run('raise', () =>
-        store.raise({ hazard, mode, source, actor, message: buildMessage(venue, hazard), requestId, issuedAt: data.issuedAt, replaces }),
+        store.raise({
+          hazard,
+          mode,
+          source,
+          actor,
+          phaseMessages: buildPhaseMessages(venue, hazard),
+          expectedDevices: managedDisplays.filter((d) => d.audience === mode).map((d) => d.id),
+          requestId,
+          issuedAt,
+          replaces,
+        }),
       );
       if (!result.ok) return reply(ack, result);
-      if (result.changed) {
+      if (result.changed && !result.replayed) { // a replay answers only the requester
         broadcast(result.incident);
         io.to('operators').emit('incident-receipts', receiptSummary(result.incident));
         logger.alert(`${mode === 'drill' ? 'Drill' : 'Live'} incident raised`, `${hazard} by ${actor} (rev ${result.incident.revision})`);
@@ -195,10 +343,12 @@ function initSocketHandler(io, { auth, store, venue, logger, crowd, liveEnabled 
     socket.on('incident:clear', (data = {}, ack) => {
       if (role !== 'operator') return reply(ack, { ok: false, error: 'forbidden' });
       if (!sessionValid()) return reply(ack, { ok: false, error: 'session_expired' });
-      const requestId = typeof data.requestId === 'string' ? data.requestId.slice(0, 80) : null;
-      const result = run('clear', () => store.clear({ incidentId: data.incidentId, actor, requestId, issuedAt: data.issuedAt }));
+      const envelope = readEnvelope(data);
+      if (envelope.error) return reply(ack, { ok: false, error: envelope.error });
+      if (liveNeedsName(data.incidentId)) return reply(ack, { ok: false, error: 'named_account_required' });
+      const result = run('clear', () => store.clear({ incidentId: data.incidentId, actor, ...envelope }));
       if (!result.ok) return reply(ack, result);
-      if (result.changed) {
+      if (result.changed && !result.replayed) { // a replay answers only the requester
         broadcast(result.incident);
         io.to('operators').emit('incident-receipts', receiptSummary(result.incident));
         logger.success('Incident cleared', `${result.incident.hazard} by ${actor} (rev ${result.incident.revision})`);
@@ -209,12 +359,12 @@ function initSocketHandler(io, { auth, store, venue, logger, crowd, liveEnabled 
     socket.on('incident:phase', (data = {}, ack) => {
       if (role !== 'operator') return reply(ack, { ok: false, error: 'forbidden' });
       if (!sessionValid()) return reply(ack, { ok: false, error: 'session_expired' });
-      const requestId = typeof data.requestId === 'string' ? data.requestId.slice(0, 80) : null;
-      const result = run('phase', () =>
-        store.setPhase({ incidentId: data.incidentId, phase: data.phase, actor, requestId, issuedAt: data.issuedAt }),
-      );
+      const envelope = readEnvelope(data);
+      if (envelope.error) return reply(ack, { ok: false, error: envelope.error });
+      if (liveNeedsName(data.incidentId)) return reply(ack, { ok: false, error: 'named_account_required' });
+      const result = run('phase', () => store.setPhase({ incidentId: data.incidentId, phase: data.phase, actor, ...envelope }));
       if (!result.ok) return reply(ack, result);
-      if (result.changed) {
+      if (result.changed && !result.replayed) { // a replay answers only the requester
         broadcast(result.incident);
         io.to('operators').emit('incident-receipts', receiptSummary(result.incident));
         logger.alert('Incident phase changed', `${result.incident.hazard} -> ${result.incident.phase} by ${actor}`);
@@ -223,14 +373,21 @@ function initSocketHandler(io, { auth, store, venue, logger, crowd, liveEnabled 
     });
 
     socket.on('incident:receipt', (data = {}) => {
-      if (role !== 'display' || !RECEIPT_STAGES.includes(data.stage)) return;
+      const field = RECEIPT_STAGES[data.stage];
+      if (role !== 'display' || !field || !Number.isInteger(data.revision)) return;
       const incident = store.findById(data.incidentId);
-      // Receipts count per revision, so the clear needs its own acknowledgement.
-      if (!incident || incident.mode !== audience || incident.revision !== data.revision) return;
-      const { byDevice } = receiptsFor(incident);
-      const entry = byDevice.get(socket.data.deviceId) || { clientType };
-      entry[data.stage === 'received' ? 'receivedAt' : 'renderedAt'] ||= new Date().toISOString();
+      // Receipts count per revision, so a phase change and the clear each need their own.
+      if (!incident || incident.mode !== audience || data.revision > incident.revision) return;
+      const byDevice = revisionReceipts(incident, data.revision);
+      if (!byDevice) return; // a revision this relay never held open
+      const entry = byDevice.get(socket.data.deviceId) || { clientType, managed: socket.data.managed };
+      const fresh = !entry[field];
+      if (fresh) {
+        entry[field] = new Date().toISOString();
+        if (field === 'renderedAt' && data.revision < incident.revision) entry.late = true;
+      }
       byDevice.set(socket.data.deviceId, entry);
+      if (entry.managed && fresh) saveReceipts();
       io.to('operators').emit('incident-receipts', receiptSummary(incident));
     });
 
@@ -240,7 +397,7 @@ function initSocketHandler(io, { auth, store, venue, logger, crowd, liveEnabled 
     });
   });
 
-  return { emitCrowd };
+  return { emitCrowd, emitDisplays, disconnectDevice, deliveryFor };
 }
 
 module.exports = { initSocketHandler, parseManagedDisplays };

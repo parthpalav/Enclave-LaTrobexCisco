@@ -1,11 +1,13 @@
+import json
 import os
 import time
 import cv2
 import argparse
 import numpy as np
 import re
+from urllib.parse import urlsplit
 from flask import Flask, render_template, Response, jsonify, request
-from multi_camera_manager import STALE_RESULT_SEC, MultiCameraManager
+from multi_camera_manager import MultiCameraManager
 from camera_tokens import CameraTokens
 
 app = Flask(__name__, template_folder="templates")
@@ -40,6 +42,25 @@ def jpeg_dimensions(data: bytes):
 def valid_pull_source(source: str) -> bool:
     s = str(source).strip()
     return s.isdigit() or s.lower().startswith(("rtsp://", "rtsps://", "http://", "https://"))
+
+
+# One physical camera has one capture owner. In the deployed stack that is CrowdVision, so the
+# control room (an evaluation view) only takes frames pushed by enrolled nodes: PULL_CAMERAS=0.
+PULL_CAMERAS = os.environ.get("PULL_CAMERAS", "1") == "1"
+# The same stream-host policy as CrowdVision: ALLOWED_STREAM_HOSTS as a JSON list (as in deploy/.env) or comma separated.
+_hosts = os.environ.get("ALLOWED_STREAM_HOSTS", "").strip()
+ALLOWED_STREAM_HOSTS = {str(h).strip().lower() for h in (json.loads(_hosts) if _hosts.startswith("[") else _hosts.split(",")) if str(h).strip()}
+
+
+def pull_source_refusal(source: str):
+    """None when this control room may open the source itself, else the reason it may not."""
+    if not PULL_CAMERAS:
+        return "cameras are captured by CrowdVision in this deployment; send frames from an enrolled node instead"
+    if ALLOWED_STREAM_HOSTS and not source.isdigit():
+        host = (urlsplit(source).hostname or "").lower()
+        if host not in ALLOWED_STREAM_HOSTS:
+            return f"stream host '{host}' is not in ALLOWED_STREAM_HOSTS"
+    return None
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 config_path = os.path.join(BASE_DIR, "config.yaml")
 camera_manager = MultiCameraManager(config_path)
@@ -68,11 +89,11 @@ def camera_token_error(camera_id: str):
     return None
 
 
-def no_signal_frame(last_frame_time: float):
+def no_signal_frame(last_frame_time: float, title: str = "NO SIGNAL"):
     """A plain frame that says the feed is stale, so a viewer never keeps an old picture as if live."""
     img = np.full((360, 640, 3), 40, np.uint8)
     seen = time.strftime("%H:%M:%S", time.localtime(last_frame_time)) if last_frame_time else "never"
-    cv2.putText(img, "NO SIGNAL", (190, 170), cv2.FONT_HERSHEY_SIMPLEX, 1.4, (80, 80, 255), 3)
+    cv2.putText(img, title, (190, 170), cv2.FONT_HERSHEY_SIMPLEX, 1.4, (80, 80, 255), 3)
     cv2.putText(img, f"last frame {seen}", (200, 220), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (220, 220, 220), 2)
     return img
 
@@ -84,13 +105,19 @@ def generate_camera_stream(worker):
     showing_stale = False
     while camera_manager.workers.get(worker.camera_id) is worker:
         seq, frame = worker.get_stream_frame_with_seq()
-        stale = time.time() - (worker.last_frame_time or 0) > STALE_RESULT_SEC
+        state = worker.state()
+        stale = state == "capture_lost"
         out = None
         if stale and not showing_stale:
             out, showing_stale = no_signal_frame(worker.last_frame_time), True
         elif not stale and frame is not None and seq != last_seq:
             out, showing_stale = frame, False
             last_seq = seq
+            if state == "inference_stalled":
+                # Frames still arrive but nothing is counted: say so on the picture itself.
+                out = frame.copy()
+                cv2.rectangle(out, (0, 0), (out.shape[1], 34), (0, 0, 160), -1)
+                cv2.putText(out, "DETECTION STALLED - counts not current", (8, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
         if out is not None:
             ret, buffer = cv2.imencode('.jpg', out, [int(cv2.IMWRITE_JPEG_QUALITY), 70])
             if ret:
@@ -212,6 +239,9 @@ def add_camera():
         return jsonify({"success": False, "error": "name contains unsupported characters"}), 400
     if not valid_pull_source(source):
         return jsonify({"success": False, "error": "source must be a device number or an rtsp/http(s) URL"}), 400
+    refusal = pull_source_refusal(source)
+    if refusal:
+        return jsonify({"success": False, "error": refusal}), 409
     if cam_id in camera_manager.workers:
         return jsonify({"success": False, "error": "a camera with this id is already connected"}), 409
     if not camera_manager.add_camera(cam_id, name, source):
@@ -253,11 +283,12 @@ def main():
         print("  [HTTPS] Phone will show 'Not Secure' warning — tap Advanced → Proceed")
         print(f"==========================================================")
 
-    # Initialize physical webcam gracefully
-    try:
-        camera_manager.add_camera("cam_1", "Camera 1 (Main Webcam)", 0)
-    except Exception as err:
-        print(f"[MultiCam] Notice: Local webcam 0 not initialized ({err}). Ready for push-stream nodes.")
+    # Local development only: in the deployed stack CrowdVision owns the cameras.
+    if PULL_CAMERAS:
+        try:
+            camera_manager.add_camera("cam_1", "Camera 1 (Main Webcam)", 0)
+        except Exception as err:
+            print(f"[MultiCam] Notice: Local webcam 0 not initialized ({err}). Ready for push-stream nodes.")
 
     ssl_context = 'adhoc' if args.https else None
     try:

@@ -14,10 +14,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import time
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import select, update
+from sqlalchemy import delete, select, update
 
 from app.core.config import Settings, get_settings
 from app.core.logger import get_logger
@@ -45,12 +46,20 @@ class StorageService:
         self._db_ok = True
         self._db_warned = False
         self.write_failures = 0  # analytics rows that could not be written (reported by /health)
+        # Per camera: the persistence loop keeps one sample per period on purpose. "lost" counts
+        # samples it tried to store that were overwritten by a newer frame before a write landed.
+        self.observations: dict[str, dict] = {}
         self._redis_warned = False
         # Camera changes the database has not recorded yet: camera id -> record to upsert,
         # or False to disable. Saved by reconcile() once the database answers.
-        self.pending: dict[str, dict | bool] = {}
+        # Kept on disk as well, so a restart before the database returns still honours them.
+        self.pending: dict[str, dict | bool] = self._load_pending()
         self.schema_ready = False
         self.cameras_restored = False
+        # Enabled saved cameras that must be streaming for the engine to be ready, and why any
+        # is not.
+        self.required: set[str] = set()
+        self.restore_errors: dict[str, str] = {}
 
     # ------------------------------------------------------------------ #
     # Availability helpers
@@ -104,6 +113,43 @@ class StorageService:
     def has_pending(self, camera_id: str) -> bool:
         return camera_id in self.pending
 
+    def _load_pending(self) -> dict[str, dict | bool]:
+        try:
+            with open(self.settings.camera_intent_file, encoding="utf-8") as fh:
+                saved = json.load(fh)
+            return {k: v for k, v in saved.items() if v is False or isinstance(v, dict)}
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError) as exc:
+            logger.error(
+                "Could not read saved camera changes %s: %s", self.settings.camera_intent_file, exc
+            )
+            return {}
+
+    def save_pending(self) -> bool:
+        """Write unsaved camera changes to disk (temp file, fsync, rename). False if that failed."""
+        path = self.settings.camera_intent_file
+        tmp = f"{path}.tmp"
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(self.pending, fh)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, path)
+            return True
+        except OSError as exc:
+            logger.error("Could not save camera changes to %s: %s", path, exc)
+            return False
+
+    def _set_pending(self, camera_id: str, value: dict | bool) -> bool:
+        self.pending[camera_id] = value
+        return self.save_pending()
+
+    def _clear_pending(self, camera_id: str) -> None:
+        if self.pending.pop(camera_id, None) is not None:
+            self.save_pending()
+
     async def close(self) -> None:
         if self._redis is not None:
             await self._redis.close()
@@ -113,7 +159,9 @@ class StorageService:
     # ------------------------------------------------------------------ #
     async def upsert_camera(self, data: dict) -> bool:
         """Save a camera's configuration. If the database is down it is kept and saved later."""
-        self.pending[data["camera_id"]] = dict(data)
+        self._set_pending(data["camera_id"], dict(data))
+        if data.get("enabled", True):
+            self.required.add(data["camera_id"])
         if not self._db_available():
             return False
         try:
@@ -130,7 +178,7 @@ class StorageService:
                     session.add(models.Camera(**data))
                 await session.commit()
             if self.pending.get(data["camera_id"]) == data:
-                del self.pending[data["camera_id"]]
+                self._clear_pending(data["camera_id"])
             return True
         except Exception as exc:  # noqa: BLE001
             self._note_db_error(exc)
@@ -143,9 +191,12 @@ class StorageService:
         """
         intent = self.pending.get(camera_id)
         if isinstance(intent, dict):
-            self.pending[camera_id] = {**intent, "enabled": enabled}
+            self._set_pending(camera_id, {**intent, "enabled": enabled})
         elif not enabled:
-            self.pending[camera_id] = False
+            self._set_pending(camera_id, False)
+        if not enabled:
+            self.required.discard(camera_id)
+            self.restore_errors.pop(camera_id, None)
         if not self._db_available():
             return False
         try:
@@ -158,7 +209,7 @@ class StorageService:
                     await session.commit()
             if isinstance(self.pending.get(camera_id), dict):
                 return await self.upsert_camera(self.pending[camera_id])
-            self.pending.pop(camera_id, None)
+            self._clear_pending(camera_id)
             return cam is not None
         except Exception as exc:  # noqa: BLE001
             self._note_db_error(exc)
@@ -210,8 +261,17 @@ class StorageService:
         if not self._db_available():
             return False
         cam = payload["camera_id"]
+        key = payload.get("observation_key")
         try:
             async with SessionLocal() as session:
+                # Already stored: an earlier commit landed but its answer was lost, or a restart
+                # replayed the sample. That commit carried the alert change too, so this is done.
+                if key and await session.scalar(
+                    select(models.FrameAnalytics.id).where(
+                        models.FrameAnalytics.observation_key == key
+                    )
+                ):
+                    return True
                 session.add(
                     models.FrameAnalytics(
                         camera_id=cam,
@@ -225,6 +285,8 @@ class StorageService:
                         movement_index=payload.get("movement_index", 0.0),
                         fps=payload.get("fps", 0.0),
                         source_kind=payload.get("source_kind"),
+                        observation_key=key,
+                        generation=payload.get("generation"),
                     )
                 )
                 alert = self._alert_for(payload) if transition == "open" else None
@@ -234,7 +296,7 @@ class StorageService:
                     await session.execute(
                         update(models.Alert)
                         .where(models.Alert.camera_id == cam, models.Alert.cleared_at.is_(None))
-                        .values(cleared_at=datetime.now(UTC))
+                        .values(cleared_at=datetime.now(UTC), closed_observation=key)
                     )
                 await session.commit()
             if alert is not None:
@@ -297,6 +359,32 @@ class StorageService:
             self._note_db_error(exc)
             raise StorageUnavailable(str(exc)) from exc
 
+    async def purge_history(self, now: datetime | None = None) -> int | None:
+        """Delete history older than the approved retention period; open episodes always stay.
+
+        Returns rows deleted, or None when no period is set or the database is unavailable.
+        """
+        days = self.settings.analytics_retention_days
+        if not days or not self._db_available():
+            return None
+        cutoff = (now or datetime.now(UTC)) - timedelta(days=days)
+        try:
+            async with SessionLocal() as session:
+                deleted = 0
+                for stmt in (
+                    delete(models.FrameAnalytics).where(models.FrameAnalytics.timestamp < cutoff),
+                    delete(models.HeatmapHistory).where(models.HeatmapHistory.timestamp < cutoff),
+                    delete(models.Alert).where(
+                        models.Alert.cleared_at.is_not(None), models.Alert.cleared_at < cutoff
+                    ),
+                ):
+                    deleted += (await session.execute(stmt)).rowcount or 0
+                await session.commit()
+            return deleted
+        except Exception as exc:  # noqa: BLE001
+            self._note_db_error(exc)
+            return None
+
     # ------------------------------------------------------------------ #
     # Alerts
     # ------------------------------------------------------------------ #
@@ -336,6 +424,7 @@ class StorageService:
             message=f"Crowd threshold exceeded: {people} people (≥{threshold})",
             people_count=people,
             max_density=payload.get("max_density", 0.0),
+            opened_observation=payload.get("observation_key"),
         )
 
     async def list_alerts(self, camera_id: str | None = None, limit: int = 100):
@@ -373,10 +462,16 @@ async def persistence_loop(
     settings = storage.settings
     period = max(0.5, settings.analytics_persist_interval / max(1, settings.target_fps))
     logger.info("Persistence loop started (every %.2fs)", period)
-    last_saved: dict[str, float] = {}
+    last_saved: dict[str, str] = {}
+    unsaved: dict[str, str] = {}  # newest sample per camera that is not stored yet
     # Open episodes come from the database, so a restart does not alert again for the same one.
     # Until the database answers, samples only refresh the cache and stay queued for saving.
     in_alert: set[str] | None = None
+
+    def not_stored(stats: dict, cam: str, key: str) -> None:
+        if unsaved.get(cam) not in (None, key):
+            stats["lost"] += 1  # the previous unsaved sample was overwritten before it was stored
+        unsaved[cam] = key
 
     while not stop_event.is_set():
         try:
@@ -387,9 +482,12 @@ async def persistence_loop(
                 if not payload:
                     continue
                 cam = payload["camera_id"]
+                key = payload.get("observation_key") or f"{cam}:{payload.get('timestamp')}"
                 # A frozen feed republishes the same sample; store each sample once.
-                if last_saved.get(cam) == payload.get("timestamp"):
+                if last_saved.get(cam) == key:
                     continue
+                stats = storage.observations.setdefault(cam, {"saved": 0, "lost": 0})
+                stats.update(generation=payload.get("generation"), processed=payload.get("seq"))
                 status = pipeline.snapshot_status()
                 payload = {
                     **payload,
@@ -398,18 +496,31 @@ async def persistence_loop(
                 }
                 if in_alert is None:
                     await storage.cache_latest(payload)
+                    not_stored(stats, cam, key)
                     continue
                 # One alert per episode: open on entering, re-arm only once the scene drops
-                # below 80% of the threshold (hysteresis).
+                # below 80% of the threshold (hysteresis). Recordings are history, never a live
+                # episode.
                 transition = None
-                if storage.exceeds_alert_threshold(payload) and cam not in in_alert:
+                if payload.get("source_kind") == "file":
+                    pass
+                elif storage.exceeds_alert_threshold(payload) and cam not in in_alert:
                     transition = "open"
                 elif cam in in_alert and storage.below_rearm_threshold(payload):
                     transition = "close"
                 # The sample and its alert change commit together; a failure retries both.
-                if not await storage.save_sample(payload, transition):
+                saved = await storage.save_sample(payload, transition)
+                if manager._pipelines.get(cam) is not pipeline:  # noqa: SLF001
+                    # Removed or replaced while this frame was in flight: its cache write must not
+                    # bring a retired camera back. The sample itself is real history and is kept.
+                    await storage.drop_cached_latest(cam)
+                if not saved:
+                    not_stored(stats, cam, key)
                     continue
-                last_saved[cam] = payload.get("timestamp")
+                last_saved[cam] = key
+                stats["saved"] += 1
+                if unsaved.pop(cam, key) != key:
+                    stats["lost"] += 1
                 if transition == "open":
                     in_alert.add(cam)
                 elif transition == "close":
@@ -457,36 +568,66 @@ async def reconcile(manager: CameraManager, storage: StorageService) -> bool:
     if storage.pending:
         return False
 
-    if not storage.cameras_restored:
-        try:
-            saved = await storage.list_cameras(strict=True)
-        except StorageUnavailable:
-            return False
-        for cam in saved:
-            if not cam.enabled:
+    # Every pass retries saved cameras that are enabled but not running (a source missing at boot
+    # comes back when it returns). An operator's own change to a camera always wins over this.
+    try:
+        saved = await storage.list_cameras(strict=True)
+    except StorageUnavailable:
+        return False
+    for cam in saved:
+        if not cam.enabled:
+            continue
+        storage.required.add(cam.camera_id)
+        async with manager.lifecycle_lock(cam.camera_id):
+            if manager.touched(cam.camera_id) or manager.get_optional(cam.camera_id):
+                storage.restore_errors.pop(cam.camera_id, None)
                 continue
-            async with manager.lifecycle_lock(cam.camera_id):
-                if manager.touched(cam.camera_id) or manager.get_optional(cam.camera_id):
-                    continue
-                try:
-                    manager.add(
-                        cam.camera_id,
-                        validate_source(cam.source, manager.settings),
-                        crowd_thresholds=cam.crowd_thresholds,
+            try:
+                manager.add(
+                    cam.camera_id,
+                    validate_source(cam.source, manager.settings),
+                    crowd_thresholds=cam.crowd_thresholds,
+                )
+                storage.restore_errors.pop(cam.camera_id, None)
+                logger.info("Restored camera '%s'", cam.camera_id)
+            except Exception as exc:  # noqa: BLE001 - one bad camera must not block the rest
+                if storage.restore_errors.get(cam.camera_id) != str(exc):
+                    logger.warning(
+                        "Could not restore camera '%s' (retrying): %s", cam.camera_id, exc
                     )
-                    logger.info("Restored camera '%s'", cam.camera_id)
-                except Exception as exc:  # noqa: BLE001 - one bad camera must not block the rest
-                    logger.warning("Could not restore camera '%s': %s", cam.camera_id, exc)
-        storage.cameras_restored = True
+                storage.restore_errors[cam.camera_id] = str(exc)
+    storage.cameras_restored = True
     return True
+
+
+def camera_readiness(manager: CameraManager, storage: StorageService) -> dict[str, str]:
+    """State of each required camera.
+
+    Ready means "streaming": a fresh frame captured and processed.
+    """
+    states = {}
+    for cam_id in sorted(storage.required):
+        pipeline = manager.get_optional(cam_id)
+        if pipeline is None:
+            states[cam_id] = "not_started"
+        else:
+            states[cam_id] = pipeline.snapshot_status()["state"]
+    return states
 
 
 async def reconcile_loop(
     manager: CameraManager, storage: StorageService, stop_event: asyncio.Event, period: float = 10.0
 ) -> None:
+    last_purge = 0.0
     while not stop_event.is_set():
         try:
             await reconcile(manager, storage)
+            if time.monotonic() - last_purge >= 3600:
+                deleted = await storage.purge_history()
+                if deleted is not None:
+                    last_purge = time.monotonic()
+                    if deleted:
+                        logger.info("Retention: deleted %d history rows", deleted)
         except Exception:  # noqa: BLE001
             logger.exception("Storage reconcile failed")
         try:

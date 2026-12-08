@@ -106,6 +106,11 @@ def test_state_separates_capture_and_inference(settings):
         == "inference_failed"
     )
     assert _bare_pipeline(settings, _last_capture_at=now, _last_processed_at=now)._state(now) == "streaming"
+    # Frames keep arriving but inference stopped without an error: a stall, never "starting".
+    stalled = _bare_pipeline(settings, _last_capture_at=now, _last_processed_at=now - 10)
+    assert stalled._state(now) == "inference_stalled"
+    first_frame_hung = _bare_pipeline(settings, _started_at=now - 10, _last_capture_at=now)
+    assert first_frame_hung._state(now) == "inference_stalled"
 
 
 class FrozenPipeline:
@@ -119,6 +124,7 @@ class FrozenPipeline:
 class CountingStorage:
     def __init__(self):
         self.settings = Settings(analytics_persist_interval=1, target_fps=100)
+        self.observations = {}
         self.saved = 0
         self.alerts = 0
         self.cached = 0
@@ -475,6 +481,8 @@ class OutageStorage:
         self._db_ok = False
         self.saved_rows = saved
         self.writes = []
+        self.required = set()
+        self.restore_errors = {}
 
     async def connect_redis(self):
         pass
@@ -526,3 +534,46 @@ async def test_saved_cameras_come_back_when_the_database_returns(monkeypatch, se
     assert manager.get("cam-a").thresholds == {"crowded": 9}
     assert ("cam-b", False) in storage.writes
     assert await reconcile(manager, storage) is True and manager.list_ids() == ["cam-a"]
+
+
+@pytest.mark.asyncio
+async def test_a_retirement_made_while_the_database_is_down_survives_a_restart(tmp_path):
+    from app.core.config import Settings
+    from app.services.storage_service import StorageService
+
+    settings = Settings(camera_intent_file=str(tmp_path / "intents.json"))
+    first = StorageService(settings)
+    first._note_db_error(ConnectionError("postgres is down"))  # noqa: SLF001
+    assert await first.set_camera_enabled("cam-b", False) is False
+    # The process dies here. A new one reads the retirement back before it restores any camera.
+    second = StorageService(settings)
+    assert second.pending == {"cam-b": False}
+    assert not second.ready
+
+
+@pytest.mark.asyncio
+async def test_a_source_missing_at_boot_is_retried_and_readiness_waits_for_frames(monkeypatch, settings, tmp_path):
+    from app.database import session
+    from app.services.storage_service import camera_readiness, reconcile
+
+    monkeypatch.setattr(camera_service, "CameraPipeline", StagedPipeline)
+
+    async def init_db():
+        return None
+
+    monkeypatch.setattr(session, "init_db", init_db)
+    clip = tmp_path / "late.mp4"
+    row = type("Cam", (), {"camera_id": "cam-a", "enabled": True, "source": str(clip), "crowd_thresholds": None})
+    storage = OutageStorage([row])
+    manager = CameraManager(settings)
+
+    assert await reconcile(manager, storage) is True
+    assert manager.list_ids() == []
+    assert "cam-a" in storage.restore_errors
+    assert camera_readiness(manager, storage) == {"cam-a": "not_started"}
+
+    clip.write_bytes(b"now it exists")
+    assert await reconcile(manager, storage) is True
+    assert manager.list_ids() == ["cam-a"]
+    assert storage.restore_errors == {}
+    assert camera_readiness(manager, storage)["cam-a"] != "not_started"

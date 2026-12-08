@@ -1,7 +1,8 @@
-"""Detection tests. Skipped automatically when weights can't be loaded
-(e.g. offline CI without model download)."""
+"""Detection tests. Missing model dependencies fail CI and may skip offline development."""
 
 from __future__ import annotations
+
+import os
 
 import numpy as np
 import pytest
@@ -26,7 +27,9 @@ def detector():
     try:
         return _load_detector()
     except Exception as exc:  # noqa: BLE001
-        pytest.skip(f"YOLO weights unavailable: {exc}")
+        if os.environ.get("REQUIRE_YOLO_TESTS") == "1":
+            raise
+        pytest.skip(f"YOLO detector unavailable: {exc}")
 
 
 def test_detector_returns_list_on_blank_frame(detector):
@@ -47,7 +50,7 @@ def test_tracking_assigns_ids_when_people_present(detector):
 
 def test_detector_finds_people_in_known_photo(detector):
     # Ultralytics ships bus.jpg with four clearly visible people.
-    cv2 = pytest.importorskip("cv2")
+    import cv2
     from ultralytics.utils import ASSETS
 
     frame = cv2.imread(str(ASSETS / "bus.jpg"))
@@ -57,7 +60,7 @@ def test_detector_finds_people_in_known_photo(detector):
 
 
 def test_track_ids_persist_across_identical_frames(detector):
-    cv2 = pytest.importorskip("cv2")
+    import cv2
     from ultralytics.utils import ASSETS
 
     frame = cv2.imread(str(ASSETS / "bus.jpg"))

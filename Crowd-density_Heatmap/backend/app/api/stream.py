@@ -28,13 +28,12 @@ async def latest_heatmap(
     pipeline = manager.get_optional(camera_id)
     if pipeline is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Camera not found")
-    jpeg = pipeline.latest_overlay_jpeg()
-    if jpeg is None:
+    latest, jpeg, _ = pipeline.latest_frame()
+    if jpeg is None or latest is None:
         raise HTTPException(status.HTTP_425_TOO_EARLY, "No frame processed yet")
 
-    latest = pipeline.current_analytics() or {}
-    if latest.get("stale", True):
-        state = pipeline.snapshot_status()["state"]
+    state = pipeline.snapshot_status()["state"]
+    if state != "streaming":
         raise HTTPException(status.HTTP_409_CONFLICT, f"Camera is {state}")
     b64 = "data:image/jpeg;base64," + base64.b64encode(jpeg).decode("ascii")
     return HeatmapOut(
@@ -43,6 +42,7 @@ async def latest_heatmap(
         image=b64,
         people_count=latest.get("people_count", 0),
         max_density=latest.get("max_density", 0.0),
+        observation_key=latest.get("observation_key"),
     )
 
 
@@ -57,17 +57,20 @@ def _mjpeg_generator(manager, pipeline, kind: str, fps: int):
     last_ts = None
 
     while pipeline.running and manager.get_optional(pipeline.camera_id) is pipeline:
-        latest = pipeline.latest_analytics() or {}
+        latest, overlay_jpeg, raw_jpeg = pipeline.latest_frame()
+        latest = latest or {}
         ts = latest.get("timestamp")
         jpeg = None
         if ts != last_ts:
-            overlay = kind == "overlay"
-            jpeg = pipeline.latest_overlay_jpeg() if overlay else pipeline.latest_raw_jpeg()
+            jpeg = overlay_jpeg if kind == "overlay" else raw_jpeg
         if jpeg is not None:
             last_ts = ts
+            key = str(latest.get("observation_key") or "").encode()
             yield (
                 boundary
-                + b"\r\nContent-Type: image/jpeg\r\nContent-Length: "
+                + b"\r\nContent-Type: image/jpeg\r\nX-Observation-Key: "
+                + key
+                + b"\r\nContent-Length: "
                 + str(len(jpeg)).encode()
                 + b"\r\n\r\n"
                 + jpeg
@@ -138,7 +141,7 @@ async def stream_live(websocket: WebSocket) -> None:
                 return
             if current is not pipeline:
                 pipeline, last_ts = current, None
-            payload = pipeline.latest_analytics()
+            payload, overlay_jpeg, raw_jpeg = pipeline.latest_frame()
             status_info = pipeline.snapshot_status()
             now = time.monotonic()
             if not (payload and payload.get("timestamp") != last_ts):
@@ -157,18 +160,15 @@ async def stream_live(websocket: WebSocket) -> None:
                     "status": status_info,
                     "analytics": payload,
                 }
-                if include_image:
-                    jpeg = pipeline.latest_overlay_jpeg()
-                    if jpeg is not None:
-                        message["image"] = "data:image/jpeg;base64," + base64.b64encode(
-                            jpeg
-                        ).decode("ascii")
-                if include_raw:
-                    raw = pipeline.latest_raw_jpeg()
-                    if raw is not None:
-                        message["raw_image"] = "data:image/jpeg;base64," + base64.b64encode(
-                            raw
-                        ).decode("ascii")
+                # The pictures and the analytics are one frame (latest_frame), never neighbours.
+                if include_image and overlay_jpeg is not None:
+                    message["image"] = "data:image/jpeg;base64," + base64.b64encode(
+                        overlay_jpeg
+                    ).decode("ascii")
+                if include_raw and raw_jpeg is not None:
+                    message["raw_image"] = "data:image/jpeg;base64," + base64.b64encode(
+                        raw_jpeg
+                    ).decode("ascii")
                 await websocket.send_json(message)
             await asyncio.sleep(period)
     except WebSocketDisconnect:

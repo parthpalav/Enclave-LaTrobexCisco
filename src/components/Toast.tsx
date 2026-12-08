@@ -16,7 +16,9 @@ interface ToastProps {
 
 export const Toast: React.FC<ToastProps> = ({ toasts, onDismiss }) => {
   return (
-    <div className="fixed top-20 right-6 z-50 flex flex-col space-y-3 max-w-sm w-full pointer-events-none">
+    // Bottom-left, away from the header and the incident controls, and click-through except its own close button,
+    // so a notice can never sit on top of End drill, phase or sign-out.
+    <div role="status" aria-live="polite" className="fixed bottom-24 left-6 z-50 flex flex-col space-y-3 max-w-sm w-full pointer-events-none">
       {toasts.map((toast) => (
         <ToastItem key={toast.id} toast={toast} onDismiss={onDismiss} />
       ))}
@@ -39,7 +41,7 @@ const ToastItem: React.FC<{ toast: ToastMessage; onDismiss: (id: string) => void
 
   return (
     <div
-      className={`pointer-events-auto flex items-center justify-between p-4 rounded-xl border shadow-xl backdrop-blur-md transition-all duration-300 transform translate-y-0 ${
+      className={`flex items-center justify-between p-4 rounded-xl border shadow-xl backdrop-blur-md transition-all duration-300 transform translate-y-0 ${
         isSuccess
           ? 'bg-emerald-950/90 border-emerald-500/40 text-emerald-100 shadow-emerald-950/40'
           : 'bg-rose-950/90 border-rose-500/40 text-rose-100 shadow-rose-950/40'
@@ -55,7 +57,7 @@ const ToastItem: React.FC<{ toast: ToastMessage; onDismiss: (id: string) => void
       </div>
       <button
         onClick={() => onDismiss(toast.id)}
-        className="ml-4 text-slate-400 hover:text-white p-1 rounded-lg transition-colors cursor-pointer"
+        className="pointer-events-auto ml-4 text-slate-400 hover:text-white p-1 rounded-lg transition-colors cursor-pointer"
         aria-label="Dismiss toast"
       >
         <X className="w-4 h-4" />

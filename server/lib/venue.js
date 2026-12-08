@@ -11,22 +11,52 @@ function loadVenue(file) {
   const problems = [];
   if (!venue.id || !venue.name) problems.push('id and name are required');
   if (!(venue.capacity > 0)) problems.push('capacity must be a positive number');
-  if (!venue.messages || !venue.messages.GENERAL) problems.push('messages.GENERAL is required as the fallback');
+  const messages = venue.messages || {};
+  if (!messages.GENERAL) problems.push('messages.GENERAL is required as the fallback');
+  // Earthquakes start with "drop, cover, hold on"; the words for moving people out must be approved up front.
+  if (!hasText(messages.EARTHQUAKE?.evacuate, ['headline', 'body', 'speech'])) {
+    problems.push('messages.EARTHQUAKE.evacuate needs headline, body and speech (what to do once the shaking stops)');
+  }
+  if (!hasText(messages.ALL_CLEAR, ['title', 'headline', 'body', 'speech'])) problems.push('messages.ALL_CLEAR needs title, headline, body and speech');
+  if (venue.allClearSeconds != null && !(venue.allClearSeconds > 0)) problems.push('allClearSeconds must be a positive number');
   for (const point of venue.assemblyPoints || []) {
     if (typeof point.latitude !== 'number' || typeof point.longitude !== 'number') {
       problems.push(`assembly point ${point.id || point.name} needs numeric latitude and longitude`);
     }
   }
+  // A route names its destination by id, so reordering the list can never change where people are sent.
+  for (const [where, m] of routedMessages(messages)) {
+    if (m.assemblyPointId != null && !(venue.assemblyPoints || []).some((p) => p.id === m.assemblyPointId)) {
+      problems.push(`${where}.assemblyPointId ${m.assemblyPointId} is not an assembly point id`);
+    }
+  }
+  const fingerprint = (venue.telemetry || {}).sourceFingerprint;
+  if (fingerprint != null && !/^[0-9a-f]{16}$/.test(fingerprint)) {
+    problems.push('telemetry.sourceFingerprint must be the 16-character source_fingerprint CrowdVision lists for the approved camera');
+  }
   const coverage = (venue.telemetry || {}).coverage;
   if (coverage && (!['venue', 'zone'].includes(coverage.scope) || (coverage.capacity != null && !(coverage.capacity > 0)))) {
     problems.push('telemetry.coverage needs scope "venue" or "zone" and, if given, a positive capacity');
   }
+  if (coverage && coverage.partial != null && typeof coverage.partial !== 'boolean') problems.push('telemetry.coverage.partial must be true or false');
   if (problems.length) throw new Error(`Invalid venue config ${file}: ${problems.join('; ')}`);
   venue.assemblyPoints = venue.assemblyPoints || [];
   venue.thresholds = { warning: 0.6, danger: 0.85, ...venue.thresholds };
   venue.telemetry = { staleAfterSeconds: 10, ...venue.telemetry };
+  venue.allClearSeconds = venue.allClearSeconds || 300;
   return venue;
 }
+
+/** Every message that is shown in an evacuate phase, with its config path: the hazards, and EARTHQUAKE.evacuate. */
+function routedMessages(messages) {
+  return HAZARDS.flatMap((h) => {
+    const m = messages[h];
+    if (!m) return [];
+    return m.evacuate ? [[`messages.${h}.evacuate`, m.evacuate]] : [[`messages.${h}`, m]];
+  });
+}
+
+const hasText = (m, keys) => Boolean(m) && keys.every((k) => typeof m[k] === 'string' && m[k].trim());
 
 /**
  * Reasons this venue may not issue live alerts. Live alerts need a real,
@@ -57,19 +87,43 @@ function liveReadiness(venue) {
     const m = venue.messages[hazard];
     if (!m || !m.title || !m.headline || !m.body || !m.speech) problems.push(`messages.${hazard} needs title, headline, body and speech`);
   }
+  // Live routes are approved one by one: each evacuate phase names its assembly point, or null for "follow staff".
+  for (const [where, m] of routedMessages(venue.messages)) {
+    if (!('assemblyPointId' in m)) problems.push(`${where} needs assemblyPointId (an approved assembly point id, or null for no route)`);
+  }
   return problems;
 }
 
-/** One canonical message per incident, used by every screen and by speech. */
-function buildMessage(venue, hazard) {
-  const text = venue.messages[hazard] || venue.messages.GENERAL;
-  return {
-    ...text,
-    venueName: venue.name,
-    venueRevision: venue.revision,
-    assemblyPoint: venue.assemblyPoints[0] || null,
-    helpContact: venue.helpContact || null,
-  };
+/**
+ * The wording for every phase of one incident, frozen at raise. The relay swaps
+ * incident.message to the matching entry on each phase change and on clear, so
+ * phones, billboards and speech always read the same server-chosen text.
+ * A hazard with shelter wording starts in shelter; the rest start in evacuate.
+ */
+function buildPhaseMessages(venue, hazard) {
+  const { evacuate, ...text } = venue.messages[hazard] || venue.messages.GENERAL;
+  const common = { venueName: venue.name, venueRevision: venue.revision, helpContact: venue.helpContact || null };
+  const noRoute = { assemblyPoint: null, accessibleAlternative: null };
+  const allClear = { ...strip(venue.messages.ALL_CLEAR), ...common, ...noRoute, showForSeconds: venue.allClearSeconds };
+  if (!evacuate) return { evacuate: { ...strip(text), ...common, ...route(venue, text) }, allClear };
+  // Shelter means stay put: no destination is shown or spoken in that phase.
+  return { shelter: { ...strip(text), ...common, ...noRoute }, evacuate: { ...strip(text), ...strip(evacuate), ...common, ...route(venue, evacuate) }, allClear };
+}
+
+const strip = ({ assemblyPointId: _id, evacuate: _e, ...rest } = {}) => rest;
+
+/**
+ * The destination for one evacuate phase: the approved assemblyPointId, null when the venue chose "no route",
+ * or (drills on an unapproved venue only, since live needs ids) the first step-free point.
+ * A destination that is not step-free always carries the first step-free one as the alternative.
+ */
+function route(venue, message) {
+  const points = venue.assemblyPoints;
+  let point;
+  if ('assemblyPointId' in message) point = message.assemblyPointId === null ? null : points.find((p) => p.id === message.assemblyPointId);
+  else point = points.find((p) => p.accessible) || points[0] || null;
+  const stepFree = points.find((p) => p.accessible) || null;
+  return { assemblyPoint: point || null, accessibleAlternative: point && !point.accessible && stepFree ? stepFree : null };
 }
 
 /** Public subset safe to send to any display. */
@@ -78,4 +132,4 @@ function publicVenue(venue, { liveEnabled = false } = {}) {
   return { id, name, isExample: Boolean(isExample), liveEnabled, capacity, assemblyPoints, helpContact: helpContact || null };
 }
 
-module.exports = { HAZARDS, loadVenue, liveReadiness, buildMessage, publicVenue };
+module.exports = { HAZARDS, loadVenue, liveReadiness, buildPhaseMessages, publicVenue };

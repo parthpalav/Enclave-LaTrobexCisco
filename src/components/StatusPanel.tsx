@@ -111,7 +111,7 @@ export const StatusPanel: React.FC<StatusPanelProps> = ({
           <div>
             <p className="text-xs font-medium text-slate-400">Current Crowd Count</p>
             <p className="text-lg font-extrabold text-slate-100 mt-0.5">
-              {crowdCount ?? '—'}
+              {crowdCount === null ? '—' : `${crowd?.coverage === 'partial' ? '≥ ' : ''}${crowdCount}`}
             </p>
             <p className={`text-[10px] ${crowd?.freshness === 'live' ? 'text-slate-500' : 'text-amber-400'}`}>{describeCrowd(crowd)}</p>
           </div>

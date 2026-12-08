@@ -52,6 +52,7 @@ class CameraStatus(BaseModel):
     last_frame_at: float | None = None
     state: str = "starting"
     source_kind: str = "device"
+    source_fingerprint: str | None = None
     model: str | None = None
     last_capture_at: float | None = None
     last_processed_at: float | None = None
@@ -108,6 +109,8 @@ class HeatmapOut(BaseModel):
     image: str = Field(..., description="Base64 JPEG data-URI of the heatmap overlay.")
     people_count: int
     max_density: float
+    # camera:generation:seq of the frame the image and the numbers both come from.
+    observation_key: str | None = None
 
 
 class HealthOut(BaseModel):
@@ -121,3 +124,11 @@ class HealthOut(BaseModel):
     storage_write_failures: int = 0
     cameras_restored: bool = True
     pending_camera_changes: int = 0
+    # Each required (enabled, saved) camera: "streaming" once a fresh frame was captured and
+    # processed.
+    cameras: dict[str, str] = {}
+    camera_errors: dict[str, str] = {}
+    # Per camera: generation, processed (frames in this generation), saved, lost. The loop
+    # stores one sample per period on purpose; "lost" are samples it tried to store that a
+    # newer frame overwrote.
+    observations: dict[str, dict] = {}

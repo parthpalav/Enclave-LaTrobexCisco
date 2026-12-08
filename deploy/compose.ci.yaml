@@ -1,0 +1,12 @@
+# Overlay for the disposable release-check stack (scripts/release-check.sh).
+# Same images as compose.yaml. Loopback-only port, live alerts forced off, a venue copy with a short all-clear.
+services:
+  caddy:
+    ports: !override
+      - "127.0.0.1:${CI_HTTPS_PORT:-8443}:443"
+  relay:
+    environment:
+      LIVE_ALERTS: disabled
+      VENUE_CONFIG: /app/config/venue.ci.json
+    volumes:
+      - ${CI_VENUE_FILE:?set by scripts/release-check.sh}:/app/config/venue.ci.json:ro

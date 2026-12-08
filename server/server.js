@@ -5,8 +5,10 @@ const logger = require('./utils/logger');
 const { createRelay } = require('./app');
 const { parseManagedDisplays } = require('./socket/socketHandler');
 const { createAuth, parseAccounts } = require('./lib/auth');
-const { loadVenue, liveReadiness } = require('./lib/venue');
+const { loadVenue } = require('./lib/venue');
+const { liveProblems } = require('./lib/deployment');
 const { IncidentStore } = require('./lib/incidentStore');
+const { DisplayRegistry } = require('./lib/displayRegistry');
 const { createCrowdState } = require('./lib/crowdState');
 const { startCameraPoll, startSimulation } = require('./services/crowdFeeds');
 
@@ -18,9 +20,8 @@ const venue = loadVenue(process.env.VENUE_CONFIG || path.join(__dirname, 'config
 // Live alerts are off unless asked for, and asking for them with an unready venue stops the relay.
 const liveEnabled = process.env.LIVE_ALERTS === 'enabled';
 if (liveEnabled) {
-  const problems = liveReadiness(venue);
-  if (!process.env.OPERATOR_ACCOUNTS) problems.push('OPERATOR_ACCOUNTS must name each operator (the shared password only runs drills)');
-  if (!process.env.CROWDSHIELD_SECRET) problems.push('CROWDSHIELD_SECRET must be set so sessions and sign-outs survive restarts');
+  // The same checks scripts/validate-deployment.js reports before a release.
+  const problems = liveProblems(venue, process.env);
   if (problems.length) {
     console.error(`LIVE_ALERTS=enabled but the relay is not ready for live alerts:\n - ${problems.join('\n - ')}`);
     process.exit(1);
@@ -41,6 +42,17 @@ if (!process.env.CROWDSHIELD_SECRET) {
 
 const dataDir = process.env.DATA_DIR || path.join(__dirname, 'data');
 require('fs').mkdirSync(dataDir, { recursive: true });
+// One relay per data folder: a second one (or a restore) would write over the first.
+try {
+  require('./lib/dataLock').holdDataLock(dataDir);
+  // An interrupted restore leaves a marker; starting now could show an empty or mixed state.
+  if (require('fs').existsSync(path.join(dataDir, 'restore-in-progress.json'))) {
+    throw new Error(`A restore into ${dataDir} was interrupted. Run "node scripts/restore.js --recover ${dataDir}" before starting the relay.`);
+  }
+} catch (err) {
+  console.error(err.message);
+  process.exit(1);
+}
 const auth = createAuth({
   secret: process.env.CROWDSHIELD_SECRET || crypto.randomBytes(32).toString('hex'),
   revocationFile: path.join(dataDir, `revoked-sessions-${venue.id}.json`),
@@ -49,6 +61,9 @@ const auth = createAuth({
   telemetryKey: process.env.TELEMETRY_KEY,
 });
 const store = new IncidentStore({ dir: dataDir, venueId: venue.id });
+if (store.current('live')?.state === 'active' && !accounts.length) {
+  logger.alert('A live incident is still active', 'No OPERATOR_ACCOUNTS are set, so nobody can move it on or end it. Set named accounts and restart.');
+}
 const cameraId = process.env.CROWD_CAMERA_ID || venue.telemetry.cameraId;
 let authority = 'push';
 if (process.env.CROWDVISION_URL) authority = 'poll';
@@ -63,10 +78,13 @@ const { server, io } = createRelay({
   crowd,
   logger,
   corsOrigins,
-  staticDir: process.env.STATIC_DIR || null,
+  staticDir: process.env.STATIC_DIR ? path.resolve(process.env.STATIC_DIR) : null,
   trustProxy: process.env.TRUST_PROXY || null,
   liveEnabled,
-  managedDisplays: parseManagedDisplays(process.env.MANAGED_DISPLAYS),
+  registry: new DisplayRegistry({
+    file: path.join(dataDir, `displays-${venue.id}.json`),
+    displays: parseManagedDisplays(process.env.MANAGED_DISPLAYS),
+  }),
 });
 
 server.listen(PORT, HOST, () => {
@@ -95,5 +113,9 @@ for (const signal of ['SIGINT', 'SIGTERM']) {
     logger.warn('Relay shutdown', `Received ${signal}`);
     io.close();
     server.close(() => process.exit(0));
+    // Idle keep-alive sockets (a reverse proxy keeps some open) would hold close() until Docker
+    // SIGKILLs the relay, which leaves the data lock behind. Exiting runs the lock release.
+    server.closeAllConnections();
+    setTimeout(() => process.exit(0), 1000).unref();
   });
 }

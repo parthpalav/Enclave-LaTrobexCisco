@@ -12,8 +12,10 @@ the async API/WebSocket layer to read without blocking the event loop.
 
 from __future__ import annotations
 
+import hashlib
 import threading
 import time
+import uuid
 from dataclasses import asdict
 
 import cv2
@@ -50,6 +52,14 @@ def source_kind(source: str) -> str:
     return "network" if parsed.lower().startswith(NETWORK_SCHEMES) else "file"
 
 
+def source_fingerprint(source: str) -> str:
+    """Names a source without its credentials, so the relay can tell a substituted camera that
+    reuses a camera_id from the installation the venue approved. A password change keeps it."""
+    from app.services.camera_service import redact_source
+
+    return hashlib.sha256(redact_source(source.strip()).encode()).hexdigest()[:16]
+
+
 class CameraPipeline:
     """Runs the full heatmap pipeline for a single camera."""
 
@@ -63,6 +73,7 @@ class CameraPipeline:
         self.camera_id = camera_id
         self.source = source
         self.source_kind = source_kind(source)
+        self.source_fingerprint = source_fingerprint(source)
         self.settings = settings
         # Resolve per-camera crowd thresholds, falling back to server defaults.
         ct = crowd_thresholds or {}
@@ -121,6 +132,10 @@ class CameraPipeline:
         # keep delivering frames while the model fails, or stop while the last
         # processed frame is still on screen.
         self._started_at: float | None = None
+        # Each pipeline is one generation of its camera; a replacement or restart starts a new one,
+        # so (camera, generation, seq) names every processed frame exactly once.
+        self.generation = uuid.uuid4().hex[:12]
+        self._seq = 0
         self._last_capture_at: float | None = None
         self._last_processed_at: float | None = None
         self._last_error: str | None = None
@@ -247,8 +262,12 @@ class CameraPipeline:
         # applies to disk/DB writes, handled in the storage layer).
         raw_jpeg = encode_jpeg(frame, self.settings.jpeg_quality)
 
+        self._seq += 1
         payload = {
             "camera_id": self.camera_id,
+            "generation": self.generation,
+            "seq": self._seq,
+            "observation_key": f"{self.camera_id}:{self.generation}:{self._seq}",
             "timestamp": result.timestamp,
             # When the frame was read, as opposed to when inference finished.
             "captured_at": captured_at if captured_at is not None else result.timestamp,
@@ -291,8 +310,12 @@ class CameraPipeline:
             return "source_unavailable" if waited > stale else "starting"
         if now - self._last_capture_at > stale:
             return "capture_lost"
-        if self._last_processed_at is None or now - self._last_processed_at > stale:
-            return "inference_failed" if self._last_error else "starting"
+        since = self._last_processed_at or self._started_at or now
+        if self._last_processed_at is None and not self._last_error and now - since <= stale:
+            return "starting"
+        if now - since > stale or self._last_processed_at is None:
+            # Frames still arrive but none are processed: a stall, not a slow start.
+            return "inference_failed" if self._last_error else "inference_stalled"
         return "streaming"
 
     def snapshot_status(self) -> dict:
@@ -307,6 +330,7 @@ class CameraPipeline:
                 "last_frame_at": self._last_frame_at,
                 "state": self._state(now),
                 "source_kind": self.source_kind,
+                "source_fingerprint": self.source_fingerprint,
                 "model": self.detector.model_name,
                 "last_capture_at": self._last_capture_at,
                 "last_processed_at": self._last_processed_at,
@@ -339,8 +363,19 @@ class CameraPipeline:
             "fps": status["fps"],
             "state": status["state"],
             "source_kind": self.source_kind,
+            "source_fingerprint": self.source_fingerprint,
+            "processed_at": latest["timestamp"],  # when inference on this frame finished
             "stale": status["state"] != "streaming",
         }
+
+    def latest_frame(self) -> tuple[dict | None, bytes | None, bytes | None]:
+        """Analytics, overlay and raw preview of one processed frame, read together.
+
+        Reading them one by one could pair a count with the next frame's picture.
+        """
+        with self._lock:
+            latest = dict(self._latest) if self._latest else None
+            return latest, self._overlay_jpeg, self._raw_jpeg
 
     def latest_overlay_jpeg(self) -> bytes | None:
         with self._lock:

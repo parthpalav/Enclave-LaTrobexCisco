@@ -3,27 +3,29 @@ import { useSearchParams } from 'react-router-dom';
 import { useSocket } from '../hooks/useSocket';
 import { AttendeeWaitingScreen } from '../components/AttendeeWaitingScreen';
 import { EmergencyScreen } from '../components/EmergencyScreen';
+import { AllClearScreen } from '../components/AllClearScreen';
 
 export const AttendeeDisplay: React.FC = () => {
   const [params] = useSearchParams();
   const audience = params.get('audience') === 'drill' ? 'drill' : 'live';
-  const { isConnected, venue, crowd, ownIncident, activeIncident, reportRendered } = useSocket({
+  const { isConnected, venue, crowd, activeIncident, allClear, reportRendered } = useSocket({
     clientType: 'attendee',
     audience,
   });
 
-  // The all-clear is confirmed as shown too, once the waiting screen is back.
-  const clearedRevision = ownIncident?.state === 'cleared' ? ownIncident : null;
+  // The clear is reported as rendered only while the all-clear itself is on screen.
   useEffect(() => {
-    if (clearedRevision) reportRendered(clearedRevision);
+    if (allClear) reportRendered(allClear);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [clearedRevision?.id, clearedRevision?.revision]);
+  }, [allClear?.id, allClear?.revision]);
 
   if (activeIncident) {
     return (
       <EmergencyScreen key={activeIncident.id} incident={activeIncident} isConnected={isConnected} onRendered={reportRendered} />
     );
   }
+
+  if (allClear) return <AllClearScreen incident={allClear} />;
 
   return (
     <AttendeeWaitingScreen

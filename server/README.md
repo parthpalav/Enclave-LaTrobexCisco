@@ -15,7 +15,8 @@ server/
 │   ├── crowdState.js       Latest camera reading, freshness and what each audience may see
 │   └── venue.js            Venue file loader and the live-readiness check
 ├── services/crowdFeeds.js  CrowdVision poller and the SIMULATE_CROWD demo feed
-├── scripts/backup.js       Copies state, audit log and sign-outs to a checked, timestamped folder
+├── scripts/backup.js       Coherent checkpoint of state, audit log, sign-outs and screen sessions, with a manifest
+├── scripts/restore.js      Verifies a backup and swaps it into a stopped relay's data folder
 ├── config/venue.json       Example venue (marked isExample, so drills only)
 └── test/                   node:test suites, run with npm test
 ```
@@ -39,32 +40,36 @@ npm test
 | `TELEMETRY_KEY` | Lets a camera service push readings to `POST /relay/telemetry` |
 | `SIMULATE_CROWD=1` | Random demo numbers, shown only to operators and drill screens |
 | `DATA_DIR` | Incident state, audit log and saved sign-outs (default `server/data`) |
-| `MANAGED_DISPLAYS` | Enrolled billboards `id:key,id:key`; a wrong key is refused, and receipts report expected vs drawn |
+| `MANAGED_DISPLAYS` | Roster `id` (live) or `id:drill`; screens enroll with a one-time code (`POST /relay/displays/:id/enrollment` by an operator, then `POST /relay/displays/enroll`) and can be revoked (`POST /relay/displays/:id/revoke`). Sessions are saved hashed in `DATA_DIR/displays-<venue>.json`. Each incident reports its fixed roster per revision: expected, rendered, in view, missing, late |
 | `PORT`, `HOST`, `CORS_ORIGINS`, `STATIC_DIR`, `TRUST_PROXY` | Bind address, allowed origins, built dashboard to serve, proxy trust |
 
 ## Incidents
 
 - One active incident per mode (`live`, `drill`). Live screens never see drills.
 - A change is applied to a copy, written to a temp file, fsynced and renamed (the folder is fsynced too), then broadcast. If the write fails nothing changes. A temp file left by a crash is ignored and overwritten.
-- Each command carries a `requestId` and the time it was first issued (`issuedAt`, ms). The outcome of every accepted command, no-ops included, is saved in the same write for 24 hours. A retry returns that outcome; a different command or operator with the same id gets `request_id_reused`; an id older than the window gets `request_expired`.
+- **Command contract (v1).** `incident:raise`, `incident:phase` and `incident:clear` must send `{ v: 1, requestId, issuedAt, ...args }`. `requestId` is 1–80 of `A-Z a-z 0-9 _ -`; `issuedAt` is when the action was first issued, in ms on the relay's clock (clients add the offset from `session.serverTime`). A missing or other `v` gets `unsupported_client` (reload the dashboard); a missing or malformed id or time gets `invalid_request`.
+- The outcome of every accepted command, no-ops included, is saved in the same write as the change, before the reply, and kept 24 hours. A retry with the same id gets that saved outcome with `replayed: true` and the original `changed`, plus `superseded: true` if a newer change has replaced it. The same id with a different command or operator gets `request_id_reused`.
+- A new id is accepted only if `issuedAt` is within 5 minutes of the relay's clock: later gets `clock_skew`, earlier gets `request_expired`. So an id the relay has forgotten can never act again, and a command lost for more than 5 minutes must be started again on purpose.
+- Recovery: a timeout or lost connection is "not confirmed". The dashboard keeps the command (in session storage, so a reload keeps it too) and retries it with the same id only when the operator presses Retry. Every answer is then confirmed, refused with a reason, or still not confirmed.
+- Concurrent commands are applied one at a time. Two different raises: one wins, the other gets `active_incident_exists` with the active incident. Two clears: one clears, the other is a no-op. A phase change racing a clear lands before it or gets `incident_cleared`. A clear or phase for an incident that was replaced gets `not_found`.
 - Raising a different hazard while one is active needs `replaces: <active id>`, otherwise `active_incident_exists`.
 - Each incident freezes the venue wording, assembly point, help contact and `venueRevision` (hash of the venue file) at raise time, so every screen and the speech agree even if the venue file changes.
 - Earthquakes start in phase `shelter` (no routes). An operator moves them to `evacuate` with `incident:phase`, which is a new revision every screen follows.
-- Displays report `received` and `rendered` for every revision, the all-clear included. "Rendered" means the screen drew it, not that someone read it.
+- Displays report `received`, `rendered` and `visible` (drawn while the page was in view) for every revision, the all-clear included. None of these means someone read it.
 - Audit entries are written in the same commit and appended to `audit-<venue>.jsonl` afterwards. A line cut short by a crash is skipped when reading, and the next append starts on a new line.
 
 ## Socket.IO
 
-Operators connect with `auth: { token }`; screens with `auth: { clientType, audience, deviceId }`.
+Operators connect with `auth: { token }`; screens with `auth: { clientType, audience, deviceId }`, enrolled screens adding `deviceSession`. `session` carries `serverTime` and `commandVersion`.
 
 | Direction | Event | Payload |
 | --- | --- | --- |
-| operator → relay | `incident:raise` (ack) | `{ hazard, mode, source, requestId, issuedAt, replaces? }` |
-| operator → relay | `incident:clear` (ack) | `{ incidentId, requestId, issuedAt }` |
-| operator → relay | `incident:phase` (ack) | `{ incidentId, phase: "evacuate", requestId, issuedAt }` |
-| screen → relay | `incident:receipt` | `{ incidentId, revision, stage: "received" \| "rendered" }` |
+| operator → relay | `incident:raise` (ack) | `{ v: 1, hazard, mode, source, requestId, issuedAt, replaces? }` |
+| operator → relay | `incident:clear` (ack) | `{ v: 1, incidentId, requestId, issuedAt }` |
+| operator → relay | `incident:phase` (ack) | `{ v: 1, incidentId, phase: "evacuate", requestId, issuedAt }` |
+| screen → relay | `incident:receipt` | `{ incidentId, revision, stage: "received" \| "rendered" \| "visible" }` |
 | relay → client | `session`, `incident-snapshot`, `incident`, `crowd-state` | venue, active incidents on connect, changes, crowd level |
-| relay → operators | `devices`, `incident-receipts`, `session-ended` | connected screens, receipt counts, token expired or revoked |
+| relay → operators | `devices`, `managed-displays`, `incident-receipts`, `session-ended` | connected screens, enrolled roster, per-revision receipts, token expired or revoked |
 
 ## HTTP
 
@@ -83,7 +88,9 @@ Receipt counts are kept in memory and reset on restart.
 
 ## Backup
 
-`npm run backup -- <DATA_DIR> <destination>` copies the incident state, audit log and saved sign-outs into `crowdshield-<time>/` with a SHA-256 manifest, after checking each state file parses. It is safe while the relay runs. To restore, stop the relay, copy the files back into `DATA_DIR`, start it and check `/relay/health`. See [`docs/OPERATIONS.md`](../docs/OPERATIONS.md).
+`npm run backup -- <DATA_DIR> <destination> [--keep N]` writes `crowdshield-<time>/` with a format-1 manifest (venue, revision, SHA-256, size, mode). It is safe while the relay runs: it keeps a copy only if the state file did not change while it read, and the audit log is not ahead of it. The destination must not be inside `DATA_DIR`.
+
+`npm run restore -- <backup> <DATA_DIR> [--venue id] [--allow-older]` verifies every file. It refuses while a relay holds `DATA_DIR/relay.lock`, and it refuses a backup older than the current state. It moves the old files to `pre-restore-<time>/`. See [`docs/OPERATIONS.md`](../docs/OPERATIONS.md).
 
 ## Crowd telemetry
 

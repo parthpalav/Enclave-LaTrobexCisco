@@ -1,7 +1,7 @@
 import React, { useState, useCallback, useEffect, useRef } from 'react';
 import { AlertTriangle, CheckCircle2 } from 'lucide-react';
-import { useSocket } from '../hooks/useSocket';
-import type { Hazard, Incident, IncidentMode, CommandResult } from '../hooks/useSocket';
+import { allClearDeadline, useSocket } from '../hooks/useSocket';
+import type { Hazard, Incident, IncidentMode, CommandResult, CommandEvent } from '../hooks/useSocket';
 import { Header } from '../components/Header';
 import { ControlButtons } from '../components/ControlButtons';
 import { HeatmapPanel } from '../components/heatmap/HeatmapPanel';
@@ -14,8 +14,10 @@ import type { ToastMessage } from '../components/Toast';
 import { QRCodePanel } from '../components/QRCodePanel';
 import { BillboardPanel } from '../components/BillboardPanel';
 import { ConnectedDevicesPanel } from '../components/ConnectedDevicesPanel';
+import { IncidentHistoryPanel } from '../components/IncidentHistoryPanel';
 import { OperatorLogin } from '../components/OperatorLogin';
-import { getOperatorToken, logout, randomId, setOperatorToken } from '../services/relay';
+import { getOperatorToken, getPendingCommands, logout, randomId, setOperatorToken, setPendingCommands } from '../services/relay';
+import type { PendingCommand } from '../services/relay';
 import { speakEmergency, stopEmergencySpeech } from '../utils/speech';
 
 const ERROR_TEXT: Record<string, string> = {
@@ -34,10 +36,13 @@ const ERROR_TEXT: Record<string, string> = {
   request_expired: 'That command is too old to apply safely. Check the current state and start again.',
   invalid_request: 'The relay could not read that command. Reload the dashboard.',
   nothing_to_replace: 'The alert you meant to replace has already ended. Raise the new alert again.',
+  phase_message_missing: 'This alert was saved without wording for the next step. End it and raise it again to send routes.',
+  unsupported_client: 'This dashboard is out of date for the relay. Reload the page.',
+  clock_skew: 'The relay could not place that command in time. Reload the dashboard and try again.',
 };
 
-// Retries after a lost acknowledgement must reuse the request id, so the relay applies the action at most once.
-const RETRYABLE = new Set(['no_acknowledgement', 'not_connected']);
+// No definite answer: the relay may or may not have applied it. These stay pending and are retried with the same request id.
+const UNCERTAIN = new Set(['no_acknowledgement', 'not_connected']);
 
 export const Dashboard: React.FC = () => {
   const [token, setToken] = useState<string | null>(() => getOperatorToken());
@@ -73,7 +78,7 @@ interface OperatorConsoleProps {
 }
 
 const OperatorConsole: React.FC<OperatorConsoleProps> = ({ token, onSignOut }) => {
-  const { isConnected, venue, incidents, devices, receipts, crowd, raiseIncident, clearIncident, setIncidentPhase } = useSocket({
+  const { isConnected, venue, incidents, devices, managedDisplays, receipts, crowd, raiseIncident, sendCommand, relayNow } = useSocket({
     clientType: 'operator',
     token,
     onUnauthorized: () => onSignOut('Your session has expired. Sign in again.'),
@@ -86,58 +91,83 @@ const OperatorConsole: React.FC<OperatorConsoleProps> = ({ token, onSignOut }) =
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   // One pending command per action, so an answer for one action never resets another.
-  const pendingRef = useRef(new Map<string, { requestId: string; issuedAt: number }>());
+  // Saved in session storage, so after a reload the operator still sees what is unconfirmed and can retry it safely.
+  const [pending, setPending] = useState<PendingCommand[]>(() => getPendingCommands(token));
+  const pendingRef = useRef(pending);
+  const updatePending = useCallback((next: PendingCommand[]) => {
+    pendingRef.current = next;
+    setPendingCommands(next);
+    setPending(next);
+  }, []);
   const spokenRef = useRef<string | null>(null);
 
   const active = (['live', 'drill'] as IncidentMode[])
     .map((m) => incidents[m])
     .filter((i): i is Incident => Boolean(i && i.state === 'active'));
   const primary = active[0] || null;
+  // A cleared incident stays on the strip while its all-clear is on screens, so staff can see which screens missed it.
+  // Same relay deadline and relay clock as the screens. shortcut: hides at the first re-render after the deadline
+  // (crowd updates re-render every 2 s); older incidents are in Incident history.
+  const recentlyCleared = (['live', 'drill'] as IncidentMode[])
+    .map((m) => incidents[m])
+    .filter((i): i is Incident => allClearDeadline(i) > relayNow());
 
   const addToast = useCallback((type: 'success' | 'error', message: string) => {
     const id = `${Date.now()}${Math.random().toString().slice(2, 5)}`;
     setToasts((prev) => [...prev, { id, type, message }]);
   }, []);
+  // Stable, so dashboard re-renders (telemetry, receipts) never restart a toast's timer.
+  const dismissToast = useCallback((id: string) => setToasts((prev) => prev.filter((t) => t.id !== id)), []);
 
+  /** Every answer becomes one of: confirmed (toast), refused with a reason (toast), or not confirmed (the pending banner). */
   const report = useCallback(
     (result: CommandResult, success: string) => {
-      if (result.ok && result.superseded) addToast('error', 'That command was already applied, but a newer change has replaced it since.');
+      if (UNCERTAIN.has(result.error || '')) return; // shown in the pending banner instead
+      if (result.ok && result.superseded) addToast('error', 'Confirmed: that command was applied earlier, but a newer change has replaced it since.');
+      else if (result.ok && result.replayed) addToast('success', result.changed ? `Confirmed: ${success}` : 'Confirmed: it was already in that state.');
       else if (result.ok) addToast('success', result.changed === false ? 'Already in that state. Nothing changed.' : success);
       else addToast('error', ERROR_TEXT[result.error || ''] || `Command failed (${result.error}).`);
     },
     [addToast],
   );
 
-  /** Same action, same request id until the relay gives a definite answer. */
+  /** Same action, same request id until the relay gives a definite answer. The entry is saved before sending. */
   const attempt = useCallback(
-    async (key: string, send: (requestId: string, issuedAt: number) => Promise<CommandResult>) => {
-      const pending = pendingRef.current.get(key) || { requestId: randomId(), issuedAt: Date.now() };
-      pendingRef.current.set(key, pending);
-      const result = await send(pending.requestId, pending.issuedAt);
-      if (!RETRYABLE.has(result.error || '')) pendingRef.current.delete(key);
+    async (key: string, label: string, event: CommandEvent, args: Record<string, unknown>) => {
+      const entry = pendingRef.current.find((p) => p.key === key) || { owner: token, key, label, event, args, requestId: randomId(), issuedAt: relayNow() };
+      updatePending([...pendingRef.current.filter((p) => p.key !== key), entry]);
+      const result = await sendCommand(entry.event, entry.args, entry);
+      if (!UNCERTAIN.has(result.error || '')) updatePending(pendingRef.current.filter((p) => p.key !== key));
       if (result.error === 'session_expired') onSignOut('Your session has ended. Sign in again.');
       return result;
     },
-    [onSignOut],
+    [onSignOut, relayNow, sendCommand, token, updatePending],
   );
 
-  // Announce each new alert once, using the same text the screens show.
+  const retryPending = async (entry: PendingCommand) => {
+    const result = await attempt(entry.key, entry.label, entry.event, entry.args);
+    report(result, `${entry.label}.`);
+  };
+
+  // Announce each alert and each phase once, with the relay's wording for the current phase (the same text the screens show).
+  // The all-clear is spoken once when an alert this console announced ends; reopening the console later stays silent.
+  const lastCleared = recentlyCleared[0] || null;
   useEffect(() => {
-    if (!primary) {
+    if (primary) {
+      const key = `${primary.id}:${primary.phase}`;
+      if (spokenRef.current === key) return;
+      spokenRef.current = key;
+      speakEmergency(`${primary.mode === 'drill' ? 'This is a drill. ' : ''}${primary.message.speech}`);
+    } else if (lastCleared && spokenRef.current?.startsWith(`${lastCleared.id}:`)) {
+      const key = `${lastCleared.id}:cleared`;
+      if (spokenRef.current === key) return;
+      spokenRef.current = key;
+      speakEmergency(`${lastCleared.mode === 'drill' ? 'This was a drill. ' : ''}${lastCleared.message.speech}`);
+    } else if (!lastCleared) {
       spokenRef.current = null;
       stopEmergencySpeech();
-      return;
     }
-    const key = `${primary.id}:${primary.phase}`;
-    if (spokenRef.current === key) return;
-    const isUpdate = spokenRef.current?.startsWith(`${primary.id}:`);
-    spokenRef.current = key;
-    const point = primary.message.assemblyPoint;
-    const text = isUpdate
-      ? `The shaking has stopped. ${point ? `Walk calmly to ${point.name}.` : 'Follow staff directions.'}`
-      : primary.message.speech;
-    speakEmergency(`${primary.mode === 'drill' ? 'This is a drill. ' : ''}${text}`);
-  }, [primary]);
+  }, [primary, lastCleared]);
 
   useEffect(() => () => stopEmergencySpeech(), []);
 
@@ -146,7 +176,7 @@ const OperatorConsole: React.FC<OperatorConsoleProps> = ({ token, onSignOut }) =
     const handleMessage = async (event: MessageEvent) => {
       if (event.origin !== window.location.origin || event.source !== iframeRef.current?.contentWindow) return;
       if (event.data?.type !== 'EEW_FLAG_E' || event.data.value !== true) return;
-      const result = await raiseIncident('EARTHQUAKE', 'drill', { source: 'seismos-drill' });
+      const result = await raiseIncident('EARTHQUAKE', 'drill', 'seismos-drill');
       if (result.changed) report(result, 'Simulator started an earthquake drill.');
       else if (!result.ok) report(result, '');
     };
@@ -156,9 +186,8 @@ const OperatorConsole: React.FC<OperatorConsoleProps> = ({ token, onSignOut }) =
 
   const handleConfirm = async (hazard: Hazard, mode: IncidentMode, replaces?: string) => {
     setIsModalOpen(false);
-    const result = await attempt(`raise:${mode}:${hazard}:${replaces || ''}`, (requestId, issuedAt) =>
-      raiseIncident(hazard, mode, { requestId, issuedAt, replaces }),
-    );
+    const label = `${mode === 'live' ? 'Raise live alert' : 'Start drill'} (${hazard.toLowerCase()})${replaces ? ', replacing the active one' : ''}`;
+    const result = await attempt(`raise:${mode}:${hazard}:${replaces || ''}`, label, 'incident:raise', { hazard, mode, source: 'manual', replaces });
     if (result.error === 'active_incident_exists' && result.incident) {
       const current = result.incident;
       const label = mode === 'live' ? 'live alert' : 'drill';
@@ -171,22 +200,18 @@ const OperatorConsole: React.FC<OperatorConsoleProps> = ({ token, onSignOut }) =
   };
 
   const handleEvacuate = async (incident: Incident) => {
-    const result = await attempt(`phase:${incident.id}:evacuate`, (requestId, issuedAt) =>
-      setIncidentPhase(incident.id, 'evacuate', requestId, issuedAt),
-    );
-    report(result, 'Routes sent to every screen.');
+    const result = await attempt(`phase:${incident.id}:evacuate`, 'Send routes', 'incident:phase', { incidentId: incident.id, phase: 'evacuate' });
+    report(result, 'Evacuate saved by the relay. Screen delivery shows in the incident strip.');
   };
 
   const handleClear = async (incident: Incident) => {
-    const result = await attempt(`clear:${incident.id}`, (requestId, issuedAt) =>
-      clearIncident(incident.id, requestId, issuedAt),
-    );
+    const result = await attempt(`clear:${incident.id}`, incident.mode === 'live' ? 'Clear live alert' : 'End drill', 'incident:clear', { incidentId: incident.id });
     report(result, incident.mode === 'live' ? 'Live alert cleared.' : 'Drill ended.');
   };
 
   return (
     <div className="h-screen w-screen bg-slate-950 text-slate-100 flex flex-col overflow-hidden font-sans select-none">
-      <Toast toasts={toasts} onDismiss={(id) => setToasts((prev) => prev.filter((t) => t.id !== id))} />
+      <Toast toasts={toasts} onDismiss={dismissToast} />
 
       <ConfirmationModal
         isOpen={isModalOpen}
@@ -218,9 +243,41 @@ const OperatorConsole: React.FC<OperatorConsoleProps> = ({ token, onSignOut }) =
         </div>
       )}
 
-      {active.map((incident) => {
+      {pending.map((entry) => (
+        <div
+          key={entry.key}
+          role="alert"
+          className="px-6 py-2 flex flex-wrap items-center gap-3 text-xs border-b shrink-0 bg-slate-800 border-amber-400/60 text-amber-100"
+        >
+          <AlertTriangle className="w-4 h-4 shrink-0 text-amber-300" />
+          <span>
+            <b>Not confirmed: {entry.label}</b> (sent {new Date(entry.issuedAt).toLocaleTimeString()}). The relay may already have applied it.
+            Retrying is safe: the same command can only apply once.
+          </span>
+          <span className="ml-auto flex gap-2">
+            <button
+              type="button"
+              onClick={() => retryPending(entry)}
+              className="rounded-lg bg-amber-400 hover:bg-amber-300 px-3 py-1 font-bold text-slate-950"
+            >
+              Retry
+            </button>
+            <button
+              type="button"
+              onClick={() => updatePending(pendingRef.current.filter((p) => p.key !== entry.key))}
+              className="rounded-lg border border-slate-500 px-3 py-1 font-semibold text-slate-200 hover:bg-slate-700"
+              title="Stop tracking it. Check the alert state below before acting again."
+            >
+              Dismiss
+            </button>
+          </span>
+        </div>
+      ))}
+
+      {[...active, ...recentlyCleared].map((incident) => {
         const delivery = receipts[incident.id];
         const isLive = incident.mode === 'live';
+        const isCleared = incident.state === 'cleared';
         return (
           <div
             key={incident.id}
@@ -229,21 +286,29 @@ const OperatorConsole: React.FC<OperatorConsoleProps> = ({ token, onSignOut }) =
             }`}
           >
             <AlertTriangle className="w-4 h-4 shrink-0" />
-            <span className="font-bold uppercase">{isLive ? 'Live alert' : 'Drill'}</span>
+            <span className="font-bold uppercase">{isLive ? 'Live alert' : 'Drill'}{isCleared && ' · all clear sent'}</span>
             <span>
-              {incident.message.title} · raised by {incident.raisedBy} at {new Date(incident.raisedAt).toLocaleTimeString()}
-              {incident.source === 'seismos-drill' && ' from the earthquake simulator'}
+              {isCleared
+                ? `Cleared by ${incident.clearedBy} at ${new Date(incident.clearedAt || '').toLocaleTimeString()}`
+                : `${incident.message.title} · raised by ${incident.raisedBy} at ${new Date(incident.raisedAt).toLocaleTimeString()}`}
+              {!isCleared && incident.source === 'seismos-drill' && ' from the earthquake simulator'}
             </span>
             {delivery && (
               <span className="font-mono">
                 {delivery.revision === incident.revision
-                  ? `received ${delivery.received} · drawn on ${delivery.rendered}${
-                      delivery.managed ? ` · enrolled ${delivery.managed.rendered}/${delivery.managed.expected}` : ''
+                  ? `open browsers: received ${delivery.received} · rendered ${delivery.rendered} · in view ${delivery.visible}${
+                      delivery.managed ? ` · enrolled screens rendered ${delivery.managed.rendered}/${delivery.managed.expected}, in view ${delivery.managed.visible}` : ''
                     }`
                   : 'waiting for screens'}
               </span>
             )}
-            {incident.phase === 'shelter' && (
+            {delivery?.revision === incident.revision && delivery.managed && delivery.managed.missing.length > 0 && (
+              <span className="font-mono font-bold">missing: {delivery.managed.missing.join(', ')}</span>
+            )}
+            {delivery?.revision === incident.revision && delivery.managed?.offline && delivery.managed.offline.length > 0 && (
+              <span className="font-mono">offline now: {delivery.managed.offline.join(', ')}</span>
+            )}
+            {!isCleared && incident.phase === 'shelter' && (
               <button
                 onClick={() => handleEvacuate(incident)}
                 className="inline-flex items-center gap-1 rounded-lg bg-amber-400 hover:bg-amber-300 px-3 py-1 font-bold text-slate-950"
@@ -251,6 +316,7 @@ const OperatorConsole: React.FC<OperatorConsoleProps> = ({ token, onSignOut }) =
                 Shaking stopped: send routes
               </button>
             )}
+            {!isCleared && (
             <button
               onClick={() => handleClear(incident)}
               className="ml-auto inline-flex items-center gap-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 px-3 py-1 font-bold text-white"
@@ -258,6 +324,7 @@ const OperatorConsole: React.FC<OperatorConsoleProps> = ({ token, onSignOut }) =
               <CheckCircle2 className="w-4 h-4" />
               {isLive ? 'Clear alert' : 'End drill'}
             </button>
+            )}
           </div>
         );
       })}
@@ -275,8 +342,9 @@ const OperatorConsole: React.FC<OperatorConsoleProps> = ({ token, onSignOut }) =
         </div>
         <div className="flex flex-col gap-4 min-h-0 overflow-y-auto">
           <QRCodePanel />
-          <BillboardPanel />
+          <BillboardPanel token={token} displays={managedDisplays} devices={devices} onError={(m) => addToast('error', m)} />
           <ConnectedDevicesPanel devices={devices} receipts={primary ? receipts[primary.id] || null : null} />
+          <IncidentHistoryPanel token={token} helpContact={venue?.helpContact ?? null} relayNow={relayNow} onSignOut={onSignOut} />
         </div>
       </div>
 

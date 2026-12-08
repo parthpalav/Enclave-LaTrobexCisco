@@ -22,6 +22,7 @@ const STATE_TEXT: Record<string, string> = {
   starting: "Starting camera…",
   capture_lost: "Camera stopped sending frames",
   inference_failed: "Detection is failing on this feed",
+  inference_stalled: "Frames arrive but detection has stalled",
   source_unavailable: "Camera source could not be opened",
   stopped: "Camera pipeline stopped",
   disabled: "Camera is disabled",

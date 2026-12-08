@@ -1,0 +1,12 @@
+{
+  "name": "crowdshield-release-check",
+  "private": true,
+  "description": "Browser and restore checks against a disposable full stack. Run through scripts/release-check.sh.",
+  "scripts": {
+    "test": "playwright test"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.65.2",
+    "socket.io-client": "^4.8.1"
+  }
+}

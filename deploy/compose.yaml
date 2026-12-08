@@ -22,6 +22,8 @@ services:
   relay:
     build: { context: .., dockerfile: deploy/Dockerfile.web }
     restart: unless-stopped
+    # The relay exits within about a second of SIGTERM and removes its data lock on the way out.
+    stop_grace_period: 10s
     environment:
       OPERATOR_PASSWORD: ${OPERATOR_PASSWORD:?set OPERATOR_PASSWORD}
       OPERATOR_ACCOUNTS: ${OPERATOR_ACCOUNTS:-}
@@ -33,6 +35,8 @@ services:
       CROWD_CAMERA_ID: ${CROWD_CAMERA_ID:-cam-1}
     volumes:
       - relay-data:/data
+      # Backups go here, not into /data; still copy them off this host.
+      - relay-backups:/backups
       # Optional: your own venue file
       # - ./venue.json:/app/config/venue.json:ro
 
@@ -47,8 +51,11 @@ services:
       CORS_ORIGINS: https://${SITE_ADDRESS:-localhost}
       REQUIRE_DATABASE: "true"
       ALLOWED_STREAM_HOSTS: ${ALLOWED_STREAM_HOSTS:-[]}
+      CAMERA_INTENT_FILE: /app/state/camera_intents.json
+      # History is kept until the venue approves a retention period, e.g. ANALYTICS_RETENTION_DAYS: "30"
     volumes:
       - ../data:/app/data:ro   # recorded clips the API may open
+      - crowdvision-state:/app/state   # camera removals not yet in the database survive a restart
     depends_on:
       postgres: { condition: service_healthy }
       redis: { condition: service_healthy }
@@ -59,6 +66,11 @@ services:
     environment:
       REQUIRE_CAMERA_TOKENS: "1"
       CAMERA_TOKEN_FILE: /data/camera_tokens.json
+      # Slot assignments and floor calibrations, on the backed-up volume with the tokens.
+      CONTROL_ROOM_STATE_DIR: /data
+      # CrowdVision owns every physical camera; the control room only takes frames pushed by
+      # enrolled nodes, so one source is never opened by two services.
+      PULL_CAMERAS: "0"
       CAMERA_TOKENS: ${CAMERA_TOKENS:-}
     volumes:
       - control-room-data:/data
@@ -90,5 +102,7 @@ services:
 volumes:
   caddy-data:
   relay-data:
+  relay-backups:
+  crowdvision-state:
   pgdata:
   control-room-data:
