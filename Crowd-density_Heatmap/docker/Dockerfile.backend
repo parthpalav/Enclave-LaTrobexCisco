@@ -33,7 +33,7 @@ COPY backend/ ./
 RUN echo "1f47a78bf100391c2a140b7ac73a1caae18c32779be7d310658112f7ac9aa78a  yolov8s.pt" | sha256sum -c -
 
 # Non-root user.
-RUN useradd -m appuser && chown -R appuser /app
+RUN mkdir -p /app/state && useradd -m appuser && chown -R appuser /app
 USER appuser
 
 EXPOSE 8000

@@ -68,7 +68,8 @@ def test_basic_auth_is_sent_with_requests(monkeypatch):
             return False
 
         def read(self):
-            return b'{"people_count": 4, "source_kind": "device", "timestamp": "2026-01-01T10:00:00"}'
+            # Processed 2 s after capture: the CSV must carry the capture time.
+            return b'{"people_count": 4, "source_kind": "device", "timestamp": 1767261602.0, "captured_at": 1767261600.0}'
 
     def fake_urlopen(req, timeout):
         seen["auth"] = req.get_header("Authorization")
@@ -77,7 +78,7 @@ def test_basic_auth_is_sent_with_requests(monkeypatch):
     monkeypatch.setattr(logger.urllib.request, "urlopen", fake_urlopen)
     logger.set_auth("op:secret")
     try:
-        assert logger.fetch_people_count("http://x", "cam-1") == (4, "ok", "2026-01-01T10:00:00")
+        assert logger.fetch_people_count("http://x", "cam-1") == (4, "ok", "2026-01-01T10:00:00.000+00:00")
     finally:
         logger.set_auth(None)
     assert seen["auth"] == "Basic b3A6c2VjcmV0"

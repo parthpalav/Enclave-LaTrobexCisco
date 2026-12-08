@@ -173,6 +173,10 @@ class Settings(BaseSettings):
     frame_height: int = Field(default=720)
     jpeg_quality: int = Field(default=80, ge=1, le=100)
     max_cameras: int = Field(default=8)
+    camera_intent_file: str = Field(
+        default=str(Path(__file__).resolve().parents[2] / "state" / "camera_intents.json"),
+        description="Camera changes the database has not saved yet, kept on disk so a restart keeps them.",
+    )
     stale_after_seconds: float = Field(
         default=5.0, description="Capture or inference older than this is reported as stale."
     )

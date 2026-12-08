@@ -84,6 +84,8 @@ Measured 2026-12-08 on a laptop SSD with a scratch deployment: a backup taken wh
 
 - **Enroll a phone or laptop**: open `/control-room/phone` while signed in. It gets its own token.
 - **Rotate a token**: enroll the same camera id again. The old token stops working immediately.
+- **Retire a CrowdVision camera** (`POST /api/v1/camera/remove`): it stops at once. The answer comes only after the removal is saved, in PostgreSQL or, while the database is down, in `CAMERA_INTENT_FILE` (the `crowdvision-state` volume), which is replayed when the database returns, across restarts too. `503` means it could not be saved anywhere: retry.
+- **CrowdVision readiness**: `/api/v1/health` is `ok` only when every enabled saved camera is `streaming` (a fresh frame captured and processed). `cameras` shows each one's state, and `camera_errors` shows why one could not start. A source missing at boot is retried every 10 s.
 - **Remove a camera**: remove it in the control room (`POST /control-room/api/remove_camera`). This also revokes its token, so a sender that keeps uploading gets `401 revoked`. It stays out until an operator enrolls it again.
 - **Inventory**: `GET /control-room/api/camera_tokens` shows each device, when it enrolled, and whether it is revoked or seeded.
 - **Headless nodes**: they use `CAMERA_TOKENS`. A rotation or revocation saved in the token file always beats the seed after a restart.

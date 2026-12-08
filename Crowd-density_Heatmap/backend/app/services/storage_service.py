@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import time
 from datetime import UTC, datetime, timedelta
 
@@ -48,9 +49,13 @@ class StorageService:
         self._redis_warned = False
         # Camera changes the database has not recorded yet: camera id -> record to upsert,
         # or False to disable. Saved by reconcile() once the database answers.
-        self.pending: dict[str, dict | bool] = {}
+        # Kept on disk as well, so a restart before the database returns still honours them.
+        self.pending: dict[str, dict | bool] = self._load_pending()
         self.schema_ready = False
         self.cameras_restored = False
+        # Enabled saved cameras that must be streaming for the engine to be ready, and why any is not.
+        self.required: set[str] = set()
+        self.restore_errors: dict[str, str] = {}
 
     # ------------------------------------------------------------------ #
     # Availability helpers
@@ -104,6 +109,41 @@ class StorageService:
     def has_pending(self, camera_id: str) -> bool:
         return camera_id in self.pending
 
+    def _load_pending(self) -> dict[str, dict | bool]:
+        try:
+            with open(self.settings.camera_intent_file, encoding="utf-8") as fh:
+                saved = json.load(fh)
+            return {k: v for k, v in saved.items() if v is False or isinstance(v, dict)}
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError) as exc:
+            logger.error("Could not read saved camera changes %s: %s", self.settings.camera_intent_file, exc)
+            return {}
+
+    def save_pending(self) -> bool:
+        """Write unsaved camera changes to disk (temp file, fsync, rename). False if that failed."""
+        path = self.settings.camera_intent_file
+        tmp = f"{path}.tmp"
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(self.pending, fh)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, path)
+            return True
+        except OSError as exc:
+            logger.error("Could not save camera changes to %s: %s", path, exc)
+            return False
+
+    def _set_pending(self, camera_id: str, value: dict | bool) -> bool:
+        self.pending[camera_id] = value
+        return self.save_pending()
+
+    def _clear_pending(self, camera_id: str) -> None:
+        if self.pending.pop(camera_id, None) is not None:
+            self.save_pending()
+
     async def close(self) -> None:
         if self._redis is not None:
             await self._redis.close()
@@ -113,7 +153,9 @@ class StorageService:
     # ------------------------------------------------------------------ #
     async def upsert_camera(self, data: dict) -> bool:
         """Save a camera's configuration. If the database is down it is kept and saved later."""
-        self.pending[data["camera_id"]] = dict(data)
+        self._set_pending(data["camera_id"], dict(data))
+        if data.get("enabled", True):
+            self.required.add(data["camera_id"])
         if not self._db_available():
             return False
         try:
@@ -130,7 +172,7 @@ class StorageService:
                     session.add(models.Camera(**data))
                 await session.commit()
             if self.pending.get(data["camera_id"]) == data:
-                del self.pending[data["camera_id"]]
+                self._clear_pending(data["camera_id"])
             return True
         except Exception as exc:  # noqa: BLE001
             self._note_db_error(exc)
@@ -143,9 +185,12 @@ class StorageService:
         """
         intent = self.pending.get(camera_id)
         if isinstance(intent, dict):
-            self.pending[camera_id] = {**intent, "enabled": enabled}
+            self._set_pending(camera_id, {**intent, "enabled": enabled})
         elif not enabled:
-            self.pending[camera_id] = False
+            self._set_pending(camera_id, False)
+        if not enabled:
+            self.required.discard(camera_id)
+            self.restore_errors.pop(camera_id, None)
         if not self._db_available():
             return False
         try:
@@ -158,7 +203,7 @@ class StorageService:
                     await session.commit()
             if isinstance(self.pending.get(camera_id), dict):
                 return await self.upsert_camera(self.pending[camera_id])
-            self.pending.pop(camera_id, None)
+            self._clear_pending(camera_id)
             return cam is not None
         except Exception as exc:  # noqa: BLE001
             self._note_db_error(exc)
@@ -457,28 +502,46 @@ async def reconcile(manager: CameraManager, storage: StorageService) -> bool:
     if storage.pending:
         return False
 
-    if not storage.cameras_restored:
-        try:
-            saved = await storage.list_cameras(strict=True)
-        except StorageUnavailable:
-            return False
-        for cam in saved:
-            if not cam.enabled:
+    # Every pass retries saved cameras that are enabled but not running (a source missing at boot
+    # comes back when it returns). An operator's own change to a camera always wins over this.
+    try:
+        saved = await storage.list_cameras(strict=True)
+    except StorageUnavailable:
+        return False
+    for cam in saved:
+        if not cam.enabled:
+            continue
+        storage.required.add(cam.camera_id)
+        async with manager.lifecycle_lock(cam.camera_id):
+            if manager.touched(cam.camera_id) or manager.get_optional(cam.camera_id):
+                storage.restore_errors.pop(cam.camera_id, None)
                 continue
-            async with manager.lifecycle_lock(cam.camera_id):
-                if manager.touched(cam.camera_id) or manager.get_optional(cam.camera_id):
-                    continue
-                try:
-                    manager.add(
-                        cam.camera_id,
-                        validate_source(cam.source, manager.settings),
-                        crowd_thresholds=cam.crowd_thresholds,
-                    )
-                    logger.info("Restored camera '%s'", cam.camera_id)
-                except Exception as exc:  # noqa: BLE001 - one bad camera must not block the rest
-                    logger.warning("Could not restore camera '%s': %s", cam.camera_id, exc)
-        storage.cameras_restored = True
+            try:
+                manager.add(
+                    cam.camera_id,
+                    validate_source(cam.source, manager.settings),
+                    crowd_thresholds=cam.crowd_thresholds,
+                )
+                storage.restore_errors.pop(cam.camera_id, None)
+                logger.info("Restored camera '%s'", cam.camera_id)
+            except Exception as exc:  # noqa: BLE001 - one bad camera must not block the rest
+                if storage.restore_errors.get(cam.camera_id) != str(exc):
+                    logger.warning("Could not restore camera '%s' (retrying): %s", cam.camera_id, exc)
+                storage.restore_errors[cam.camera_id] = str(exc)
+    storage.cameras_restored = True
     return True
+
+
+def camera_readiness(manager: CameraManager, storage: StorageService) -> dict[str, str]:
+    """State of each required camera. Ready means "streaming": a fresh frame captured and processed."""
+    states = {}
+    for cam_id in sorted(storage.required):
+        pipeline = manager.get_optional(cam_id)
+        if pipeline is None:
+            states[cam_id] = "not_started"
+        else:
+            states[cam_id] = pipeline.snapshot_status()["state"]
+    return states
 
 
 async def reconcile_loop(

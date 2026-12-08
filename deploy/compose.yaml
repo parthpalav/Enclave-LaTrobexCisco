@@ -49,8 +49,10 @@ services:
       CORS_ORIGINS: https://${SITE_ADDRESS:-localhost}
       REQUIRE_DATABASE: "true"
       ALLOWED_STREAM_HOSTS: ${ALLOWED_STREAM_HOSTS:-[]}
+      CAMERA_INTENT_FILE: /app/state/camera_intents.json
     volumes:
       - ../data:/app/data:ro   # recorded clips the API may open
+      - crowdvision-state:/app/state   # camera removals not yet in the database survive a restart
     depends_on:
       postgres: { condition: service_healthy }
       redis: { condition: service_healthy }
@@ -93,5 +95,6 @@ volumes:
   caddy-data:
   relay-data:
   relay-backups:
+  crowdvision-state:
   pgdata:
   control-room-data:

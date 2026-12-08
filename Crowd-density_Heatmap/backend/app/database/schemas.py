@@ -121,3 +121,6 @@ class HealthOut(BaseModel):
     storage_write_failures: int = 0
     cameras_restored: bool = True
     pending_camera_changes: int = 0
+    # Each required (enabled, saved) camera: "streaming" once a fresh frame was captured and processed.
+    cameras: dict[str, str] = {}
+    camera_errors: dict[str, str] = {}

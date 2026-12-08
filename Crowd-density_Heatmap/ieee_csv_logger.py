@@ -55,7 +55,7 @@ import json
 import os
 import sys
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -145,6 +145,15 @@ def get_active_camera_id(api_url: str) -> str:
     return "CAM"
 
 
+def _iso_utc(value) -> str | None:
+    """An epoch-seconds capture time as ISO 8601 UTC; strings pass through; anything else is None."""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return datetime.fromtimestamp(value, tz=timezone.utc).isoformat(timespec="milliseconds")
+    return value if isinstance(value, str) else None
+
+
 def fetch_people_count(api_url: str, camera_id: str) -> tuple[int | None, str, str | None]:
     """Current count, a status and when the frame was captured. Count is None with no current reading."""
     url = f"{api_url.rstrip('/')}/analytics/current?camera_id={urllib.parse.quote(camera_id)}&fresh=true"
@@ -154,7 +163,9 @@ def fetch_people_count(api_url: str, camera_id: str) -> tuple[int | None, str, s
         if not isinstance(count, int):
             return None, "invalid_reading", None
         status = "recording" if data.get("source_kind") == "file" else "ok"
-        return count, status, data.get("timestamp")
+        # "timestamp" is when the engine processed the frame; the capture time is its own field.
+        # Without one the column stays empty rather than showing the processing time as capture time.
+        return count, status, _iso_utc(data.get("captured_at"))
     except urllib.error.HTTPError as err:
         status = {401: "unauthorized", 404: "camera_not_running", 409: "camera_not_streaming"}.get(
             err.code, f"http_{err.code}"

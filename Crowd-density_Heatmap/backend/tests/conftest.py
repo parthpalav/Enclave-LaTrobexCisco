@@ -2,8 +2,14 @@
 
 from __future__ import annotations
 
+import os
+import tempfile
+
 import numpy as np
 import pytest
+
+# Camera intents a test saves go to a temp folder, never into the repository.
+os.environ.setdefault("CAMERA_INTENT_FILE", os.path.join(tempfile.mkdtemp(), "camera_intents.json"))
 
 
 @pytest.fixture
