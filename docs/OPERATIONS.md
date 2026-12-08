@@ -25,8 +25,9 @@ CrowdShield adds a channel. It never replaces the venue's emergency plan, warden
    - A checked venue file, mounted at `/app/config/venue.json`.
    - `MANAGED_DISPLAYS` listing every billboard id, then enroll each from the dashboard (Digital Billboard → Enroll, open the link on that screen within 10 minutes).
    - `ALLOWED_STREAM_HOSTS` for network cameras.
-2. Start: `dc up -d --build`.
-3. Leave `LIVE_ALERTS=disabled` until a drill has passed (section 7). With `enabled`, the relay refuses to start if the venue file fails the live-readiness check, and the log lists every problem.
+2. Check the venue file and `.env` together: `node server/scripts/validate-deployment.js --env deploy/.env --venue <your venue.json> [--crowdvision https://<user>:<pass>@<site>/api/v1]`. It lists the named operators, enrolled screens, the approved camera, and what each hazard tells people and where it sends them (step-free or not), then every **ERROR** (blocks the release: example values left in `.env`, short secrets, duplicate operators, an old `MANAGED_DISPLAYS`, a camera that is not the approved source, and with live alerts every live-readiness problem) and **WARNING** (the release owner accepts these in writing, e.g. drills only, the packaged example venue, no approved camera). Exit code 1 means do not switch this release on. Keep the output with the release record; the relay applies the same live checks at startup.
+3. Start: `dc up -d --build`.
+4. Leave `LIVE_ALERTS=disabled` until a drill has passed (section 7). With `enabled`, the relay refuses to start if the venue file fails the live-readiness check, and the log lists every problem.
 
 ## 3. Readiness checks
 
@@ -48,8 +49,9 @@ The relay health check returns 503 when the data volume cannot take a synced wri
 
 1. writes `release-evidence/release-manifest.json`: the commit, whether the tree was clean, every service's image id, and SHA-256 of the resolved Compose config, the Caddyfile and `venue.json`
 2. checks HTTPS with Caddy's own local CA, plus relay and CrowdVision health
-3. runs `e2e/release.spec.ts` in Chromium, Firefox and WebKit: sign-in, earthquake drill, evacuate, relay outage and recovery, keyboard End drill, all-clear expiry on phones with clocks 10 min fast and slow, late joins, and live screens that stay idle throughout
-4. runs `e2e/restore-drill.mjs`: a backup, then restores killed from outside just before the state file is installed (with the staged copy damaged and intact), `--recover`, a clean rollback, and refusal of an old `id:key` display list and the `985102e` venue file
+3. runs `e2e/release.spec.ts` in Chromium, Firefox and WebKit: sign-in, earthquake drill, evacuate, relay outage and recovery, keyboard End drill, all-clear expiry on phones with clocks 10 min fast and slow, late joins, live screens that stay idle throughout, then incident history: open the ended drill, acknowledge it, export it
+4. checks the control-room state survives a container replacement and a restore from `docker cp`, and saves the deployment report (`deployment-report.txt`)
+5. runs `e2e/restore-drill.mjs`: a backup, then restores killed from outside just before the state file is installed (with the staged copy damaged and intact), `--recover`, a clean rollback, and refusal of an old `id:key` display list and the `985102e` venue file
 
 CI runs it on every pull request (job "Release check") and keeps `release-evidence/` as an artifact. Staging evidence must come from the images you will promote: compare their ids with the manifest. Locally: `cd e2e && npm ci && npx playwright install`, then `scripts/release-check.sh`. `KEEP_STACK=1` leaves the stack up; `PLAYWRIGHT_ARGS="--project chromium"` picks browsers. Playwright's Firefox does not start on macOS 27, so run Firefox in the `mcr.microsoft.com/playwright` image or rely on CI.
 
@@ -160,7 +162,7 @@ Checked 2026-12-08 on scratch data with real relay processes, in both directions
 3. Change `MANAGED_DISPLAYS` from `id:key` to `id` or `id:drill`. The new build refuses the old form. After the upgrade, enroll each screen from the dashboard with its one-time link, because old keys no longer work.
 4. Deploy, then run section 3.
 
-Rollback to `985102e` on the same data works: the old build reads the new state and ignores `receipts-*`, `displays-*` and `relay.lock`. Put the old `MANAGED_DISPLAYS` keys back, and reload dashboards, because the old build does not understand the new command envelope.
+Rollback to `985102e` on the same data works: the old build reads the new state and ignores `receipts-*`, `displays-*` and `relay.lock`. Its first commit rewrites the state file without the incident archive and staff actions (T11); restore the backup taken before the rollback when you roll forward again to get that history back. Put the old `MANAGED_DISPLAYS` keys back, and reload dashboards, because the old build does not understand the new command envelope.
 
 ## 9. Measured load (loopback)
 

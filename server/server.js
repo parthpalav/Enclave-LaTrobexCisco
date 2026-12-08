@@ -5,7 +5,8 @@ const logger = require('./utils/logger');
 const { createRelay } = require('./app');
 const { parseManagedDisplays } = require('./socket/socketHandler');
 const { createAuth, parseAccounts } = require('./lib/auth');
-const { loadVenue, liveReadiness } = require('./lib/venue');
+const { loadVenue } = require('./lib/venue');
+const { liveProblems } = require('./lib/deployment');
 const { IncidentStore } = require('./lib/incidentStore');
 const { DisplayRegistry } = require('./lib/displayRegistry');
 const { createCrowdState } = require('./lib/crowdState');
@@ -19,9 +20,8 @@ const venue = loadVenue(process.env.VENUE_CONFIG || path.join(__dirname, 'config
 // Live alerts are off unless asked for, and asking for them with an unready venue stops the relay.
 const liveEnabled = process.env.LIVE_ALERTS === 'enabled';
 if (liveEnabled) {
-  const problems = liveReadiness(venue);
-  if (!process.env.OPERATOR_ACCOUNTS) problems.push('OPERATOR_ACCOUNTS must name each operator (the shared password only runs drills)');
-  if (!process.env.CROWDSHIELD_SECRET) problems.push('CROWDSHIELD_SECRET must be set so sessions and sign-outs survive restarts');
+  // The same checks scripts/validate-deployment.js reports before a release.
+  const problems = liveProblems(venue, process.env);
   if (problems.length) {
     console.error(`LIVE_ALERTS=enabled but the relay is not ready for live alerts:\n - ${problems.join('\n - ')}`);
     process.exit(1);

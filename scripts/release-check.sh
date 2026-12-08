@@ -44,6 +44,9 @@ if git -C "$ROOT" cat-file -e 985102e:server/config/venue.json 2>/dev/null; then
   export LEGACY_VENUE="$WORK/legacy-venue.json"
 fi
 
+echo "== deployment report (venue, operators, screens, camera, routes, secrets)"
+node "$ROOT/server/scripts/validate-deployment.js" --env "$WORK/.env" --venue "$CI_VENUE_FILE" | tee "$OUT/deployment-report.txt"
+
 echo "== build and start $PROJECT"
 dc build
 dc up -d --wait --wait-timeout 600

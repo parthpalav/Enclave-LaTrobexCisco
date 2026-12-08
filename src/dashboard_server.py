@@ -1,3 +1,4 @@
+import json
 import os
 import time
 import cv2
@@ -46,8 +47,9 @@ def valid_pull_source(source: str) -> bool:
 # One physical camera has one capture owner. In the deployed stack that is CrowdVision, so the
 # control room (an evaluation view) only takes frames pushed by enrolled nodes: PULL_CAMERAS=0.
 PULL_CAMERAS = os.environ.get("PULL_CAMERAS", "1") == "1"
-# The same stream-host policy as CrowdVision (ALLOWED_STREAM_HOSTS, comma separated).
-ALLOWED_STREAM_HOSTS = {h.strip().lower() for h in os.environ.get("ALLOWED_STREAM_HOSTS", "").split(",") if h.strip()}
+# The same stream-host policy as CrowdVision: ALLOWED_STREAM_HOSTS as a JSON list (as in deploy/.env) or comma separated.
+_hosts = os.environ.get("ALLOWED_STREAM_HOSTS", "").strip()
+ALLOWED_STREAM_HOSTS = {str(h).strip().lower() for h in (json.loads(_hosts) if _hosts.startswith("[") else _hosts.split(",")) if str(h).strip()}
 
 
 def pull_source_refusal(source: str):
