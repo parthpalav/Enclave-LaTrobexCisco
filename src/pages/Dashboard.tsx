@@ -18,6 +18,8 @@ import { IncidentHistoryPanel } from '../components/IncidentHistoryPanel';
 import { OperatorLogin } from '../components/OperatorLogin';
 import { getOperatorToken, getPendingCommands, logout, randomId, setOperatorToken, setPendingCommands } from '../services/relay';
 import type { PendingCommand } from '../services/relay';
+
+const onDemoStage = new URLSearchParams(window.location.search).has('stage');
 import { speakEmergency, stopEmergencySpeech } from '../utils/speech';
 
 const ERROR_TEXT: Record<string, string> = {
@@ -337,9 +339,12 @@ const OperatorConsole: React.FC<OperatorConsoleProps> = ({ token, onSignOut }) =
       />
 
       <div className="flex-1 p-4 md:p-6 grid grid-cols-1 lg:grid-cols-4 gap-4 min-h-0 bg-slate-950">
-        <div className="lg:col-span-3 flex flex-col min-h-0">
-          <HeatmapPanel />
-        </div>
+        {/* The demo stage (/demo) runs without the camera service, so its heatmap would only say disconnected. */}
+        {!onDemoStage && (
+          <div className="lg:col-span-3 flex flex-col min-h-0">
+            <HeatmapPanel />
+          </div>
+        )}
         <div className="flex flex-col gap-4 min-h-0 overflow-y-auto">
           <QRCodePanel />
           <BillboardPanel token={token} displays={managedDisplays} devices={devices} onError={(m) => addToast('error', m)} />

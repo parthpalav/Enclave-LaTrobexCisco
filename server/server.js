@@ -103,8 +103,8 @@ server.listen(PORT, HOST, () => {
     startCameraPoll({ baseUrl: process.env.CROWDVISION_URL, cameraId, crowd, logger });
     logger.info('Crowd feed', `Polling CrowdVision camera ${cameraId}`);
   } else if (process.env.SIMULATE_CROWD === '1') {
-    startSimulation({ crowd, venue });
-    logger.warn('Crowd feed', 'SIMULATE_CROWD=1: random demo numbers for operators and drill screens only');
+    startSimulation({ crowd, venue, store });
+    logger.warn('Crowd feed', 'SIMULATE_CROWD=1: a scripted demo crowd that fills up and empties during a drill evacuation, for operators and drill screens only');
   } else {
     logger.warn('Crowd feed', 'No CROWDVISION_URL set. Crowd level shows as unavailable until a camera reports.');
   }
