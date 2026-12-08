@@ -149,17 +149,24 @@ const OperatorConsole: React.FC<OperatorConsoleProps> = ({ token, onSignOut }) =
   };
 
   // Announce each alert and each phase once, with the relay's wording for the current phase (the same text the screens show).
+  // The all-clear is spoken once when an alert this console announced ends; reopening the console later stays silent.
+  const lastCleared = recentlyCleared[0] || null;
   useEffect(() => {
-    if (!primary) {
+    if (primary) {
+      const key = `${primary.id}:${primary.phase}`;
+      if (spokenRef.current === key) return;
+      spokenRef.current = key;
+      speakEmergency(`${primary.mode === 'drill' ? 'This is a drill. ' : ''}${primary.message.speech}`);
+    } else if (lastCleared && spokenRef.current?.startsWith(`${lastCleared.id}:`)) {
+      const key = `${lastCleared.id}:cleared`;
+      if (spokenRef.current === key) return;
+      spokenRef.current = key;
+      speakEmergency(`${lastCleared.mode === 'drill' ? 'This was a drill. ' : ''}${lastCleared.message.speech}`);
+    } else if (!lastCleared) {
       spokenRef.current = null;
       stopEmergencySpeech();
-      return;
     }
-    const key = `${primary.id}:${primary.phase}`;
-    if (spokenRef.current === key) return;
-    spokenRef.current = key;
-    speakEmergency(`${primary.mode === 'drill' ? 'This is a drill. ' : ''}${primary.message.speech}`);
-  }, [primary]);
+  }, [primary, lastCleared]);
 
   useEffect(() => () => stopEmergencySpeech(), []);
 

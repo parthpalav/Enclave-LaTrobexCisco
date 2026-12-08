@@ -137,7 +137,7 @@ A pass needs three things:
 Checked 2026-12-08 on scratch data with real relay processes, in both directions.
 
 1. End every incident and back up (section 4). A drill or live incident raised by the old build has no per-phase wording, so the new build refuses to move it to evacuate (`phase_message_missing`). Clearing it still works.
-2. Add `messages.EARTHQUAKE.evacuate` and `messages.ALL_CLEAR` (and optionally `allClearSeconds`) to your venue file. The new build refuses to start without them and names the missing keys.
+2. Add `messages.EARTHQUAKE.evacuate` and `messages.ALL_CLEAR` (and optionally `allClearSeconds`) to your venue file. The new build refuses to start without them and names the missing keys. Add `assemblyPointId` to each evacuate-phase message (each hazard, and `EARTHQUAKE.evacuate`). Drills fall back to the first step-free point without it; live readiness lists every one that is missing.
 3. Change `MANAGED_DISPLAYS` from `id:key` to `id` or `id:drill`. The new build refuses the old form. After the upgrade, enroll each screen from the dashboard with its one-time link, because old keys no longer work.
 4. Deploy, then run section 3.
 

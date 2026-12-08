@@ -1143,3 +1143,46 @@ test('screen enroll and revoke are in the durable audit log with who did it', as
     ['display_revoked', 'lobby-1', 'Tester'],
   ]);
 });
+
+test('each evacuate phase sends people to its approved assembly point by id, with a step-free alternative', async (t) => {
+  const os = require('os');
+  const path = require('path');
+  const { loadVenue, buildPhaseMessages, liveReadiness } = require('../lib/venue');
+  const raw = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'config', 'venue.json'), 'utf8'));
+  raw.assemblyPoints = [
+    { id: 'stairs', name: 'Upper terrace', latitude: -37.72, longitude: 145.04, accessible: false },
+    { id: 'lawn', name: 'North Lawn', latitude: -37.72, longitude: 145.05, accessible: true, note: 'East ramp' },
+  ];
+  raw.messages.FIRE.assemblyPointId = 'stairs';
+  raw.messages.EARTHQUAKE.evacuate.assemblyPointId = 'lawn';
+  raw.messages.OVERCROWDING.assemblyPointId = null; // "follow staff", no destination
+  raw.messages.GENERAL.assemblyPointId = 'lawn';
+  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'venue-')), 'venue.json');
+  fs.writeFileSync(file, JSON.stringify(raw));
+  const v = loadVenue(file);
+
+  const fire = buildPhaseMessages(v, 'FIRE').evacuate;
+  assert.deepEqual([fire.assemblyPoint.id, fire.accessibleAlternative.id], ['stairs', 'lawn'], 'not simply the first listed point');
+  assert.equal('assemblyPointId' in fire, false);
+  const quake = buildPhaseMessages(v, 'EARTHQUAKE');
+  assert.deepEqual([quake.shelter.assemblyPoint, quake.evacuate.assemblyPoint.id, quake.evacuate.accessibleAlternative], [null, 'lawn', null]);
+  assert.equal(buildPhaseMessages(v, 'OVERCROWDING').evacuate.assemblyPoint, null);
+  assert.equal(quake.allClear.assemblyPoint, null);
+
+  // Live needs every evacuate route named; an unknown id stops the venue loading at all.
+  delete raw.messages.GENERAL.assemblyPointId;
+  fs.writeFileSync(file, JSON.stringify(raw));
+  assert.match(liveReadiness({ ...loadVenue(file), isExample: false }).join(' | '), /messages.GENERAL needs assemblyPointId/);
+  raw.messages.GENERAL.assemblyPointId = 'car-park';
+  fs.writeFileSync(file, JSON.stringify(raw));
+  assert.throws(() => loadVenue(file), /car-park is not an assembly point id/);
+
+  // The route is frozen at raise: a late joiner and a restarted relay send people to the same place.
+  const relay = await startRelay({ venueOverride: { ...v, isExample: false } });
+  t.after(relay.close);
+  const op = await relay.operator();
+  const raised = (await emitAck(op, 'incident:raise', { hazard: 'FIRE', mode: 'drill' })).incident;
+  const late = await relay.client({ clientType: 'attendee', audience: 'drill' });
+  const seen = await waitFor(() => received(late, 'incident-snapshot')[0]?.find((i) => i.id === raised.id));
+  assert.deepEqual([seen.message.assemblyPoint.id, seen.message.accessibleAlternative.id], ['stairs', 'lawn']);
+});

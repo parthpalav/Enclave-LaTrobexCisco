@@ -60,6 +60,8 @@ export interface IncidentMessage {
   /** Version of the venue file this wording and route came from. */
   venueRevision?: string;
   assemblyPoint: AssemblyPoint | null;
+  /** Set when assemblyPoint is not step-free: the step-free destination to offer alongside it. */
+  accessibleAlternative?: AssemblyPoint | null;
   helpContact: HelpContact | null;
   /** Set on the all-clear message: how long screens show it after the clear. */
   showForSeconds?: number;

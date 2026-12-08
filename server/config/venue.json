@@ -27,7 +27,8 @@
       "headline": "Move calmly away from the crowded area",
       "body": "Walk, do not run. Follow staff directions to the assembly area.",
       "detail": "Keep exits and emergency corridors clear.",
-      "speech": "Attention please. Crowd safety alert. Walk calmly away from the crowded area and follow staff directions to the assembly area."
+      "speech": "Attention please. Crowd safety alert. Walk calmly away from the crowded area and follow staff directions to the assembly area.",
+      "assemblyPointId": "north-lawn"
     },
     "EARTHQUAKE": {
       "title": "Earthquake warning",
@@ -39,7 +40,8 @@
         "headline": "The shaking has stopped. Leave calmly",
         "body": "Walk to the assembly area. Do not use lifts. Watch for fallen objects and broken glass.",
         "detail": "Help others if you can do so safely. Wait at the assembly area for staff.",
-        "speech": "The shaking has stopped. Walk calmly to the assembly area. Do not use the lifts."
+        "speech": "The shaking has stopped. Walk calmly to the assembly area. Do not use the lifts.",
+        "assemblyPointId": "north-lawn"
       }
     },
     "FIRE": {
@@ -47,14 +49,16 @@
       "headline": "Leave the building by the nearest safe exit",
       "body": "Do not use lifts. Help others if you can do so safely.",
       "detail": "Go to the assembly area and wait for further instructions.",
-      "speech": "Fire evacuation. Leave the building by the nearest safe exit. Do not use the lifts."
+      "speech": "Fire evacuation. Leave the building by the nearest safe exit. Do not use the lifts.",
+      "assemblyPointId": "north-lawn"
     },
     "GENERAL": {
       "title": "Emergency alert",
       "headline": "Follow staff instructions",
       "body": "Stay calm and listen for further announcements.",
       "detail": "Keep exits clear.",
-      "speech": "Attention please. Follow staff instructions and stay calm."
+      "speech": "Attention please. Follow staff instructions and stay calm.",
+      "assemblyPointId": "north-lawn"
     },
     "ALL_CLEAR": {
       "title": "All clear",

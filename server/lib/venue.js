@@ -24,6 +24,12 @@ function loadVenue(file) {
       problems.push(`assembly point ${point.id || point.name} needs numeric latitude and longitude`);
     }
   }
+  // A route names its destination by id, so reordering the list can never change where people are sent.
+  for (const [where, m] of routedMessages(messages)) {
+    if (m.assemblyPointId != null && !(venue.assemblyPoints || []).some((p) => p.id === m.assemblyPointId)) {
+      problems.push(`${where}.assemblyPointId ${m.assemblyPointId} is not an assembly point id`);
+    }
+  }
   const coverage = (venue.telemetry || {}).coverage;
   if (coverage && (!['venue', 'zone'].includes(coverage.scope) || (coverage.capacity != null && !(coverage.capacity > 0)))) {
     problems.push('telemetry.coverage needs scope "venue" or "zone" and, if given, a positive capacity');
@@ -34,6 +40,15 @@ function loadVenue(file) {
   venue.telemetry = { staleAfterSeconds: 10, ...venue.telemetry };
   venue.allClearSeconds = venue.allClearSeconds || 300;
   return venue;
+}
+
+/** Every message that is shown in an evacuate phase, with its config path: the hazards, and EARTHQUAKE.evacuate. */
+function routedMessages(messages) {
+  return HAZARDS.flatMap((h) => {
+    const m = messages[h];
+    if (!m) return [];
+    return m.evacuate ? [[`messages.${h}.evacuate`, m.evacuate]] : [[`messages.${h}`, m]];
+  });
 }
 
 const hasText = (m, keys) => Boolean(m) && keys.every((k) => typeof m[k] === 'string' && m[k].trim());
@@ -67,6 +82,10 @@ function liveReadiness(venue) {
     const m = venue.messages[hazard];
     if (!m || !m.title || !m.headline || !m.body || !m.speech) problems.push(`messages.${hazard} needs title, headline, body and speech`);
   }
+  // Live routes are approved one by one: each evacuate phase names its assembly point, or null for "follow staff".
+  for (const [where, m] of routedMessages(venue.messages)) {
+    if (!('assemblyPointId' in m)) problems.push(`${where} needs assemblyPointId (an approved assembly point id, or null for no route)`);
+  }
   return problems;
 }
 
@@ -78,15 +97,28 @@ function liveReadiness(venue) {
  */
 function buildPhaseMessages(venue, hazard) {
   const { evacuate, ...text } = venue.messages[hazard] || venue.messages.GENERAL;
-  const common = {
-    venueName: venue.name,
-    venueRevision: venue.revision,
-    assemblyPoint: venue.assemblyPoints[0] || null,
-    helpContact: venue.helpContact || null,
-  };
-  const allClear = { ...venue.messages.ALL_CLEAR, ...common, showForSeconds: venue.allClearSeconds };
-  if (!evacuate) return { evacuate: { ...text, ...common }, allClear };
-  return { shelter: { ...text, ...common }, evacuate: { ...text, ...evacuate, ...common }, allClear };
+  const common = { venueName: venue.name, venueRevision: venue.revision, helpContact: venue.helpContact || null };
+  const noRoute = { assemblyPoint: null, accessibleAlternative: null };
+  const allClear = { ...strip(venue.messages.ALL_CLEAR), ...common, ...noRoute, showForSeconds: venue.allClearSeconds };
+  if (!evacuate) return { evacuate: { ...strip(text), ...common, ...route(venue, text) }, allClear };
+  // Shelter means stay put: no destination is shown or spoken in that phase.
+  return { shelter: { ...strip(text), ...common, ...noRoute }, evacuate: { ...strip(text), ...strip(evacuate), ...common, ...route(venue, evacuate) }, allClear };
+}
+
+const strip = ({ assemblyPointId: _id, evacuate: _e, ...rest } = {}) => rest;
+
+/**
+ * The destination for one evacuate phase: the approved assemblyPointId, null when the venue chose "no route",
+ * or (drills on an unapproved venue only, since live needs ids) the first step-free point.
+ * A destination that is not step-free always carries the first step-free one as the alternative.
+ */
+function route(venue, message) {
+  const points = venue.assemblyPoints;
+  let point;
+  if ('assemblyPointId' in message) point = message.assemblyPointId === null ? null : points.find((p) => p.id === message.assemblyPointId);
+  else point = points.find((p) => p.accessible) || points[0] || null;
+  const stepFree = points.find((p) => p.accessible) || null;
+  return { assemblyPoint: point || null, accessibleAlternative: point && !point.accessible && stepFree ? stepFree : null };
 }
 
 /** Public subset safe to send to any display. */

@@ -208,6 +208,9 @@ export const BillboardDisplay: React.FC = () => {
                   ? 'Stay where you are'
                   : (message?.assemblyPoint?.name ?? 'Follow staff directions')}
               </h4>
+              {activeIncident?.phase !== 'shelter' && message?.accessibleAlternative && (
+                <p className="text-lg font-bold text-amber-100">Step-free: {message.accessibleAlternative.name}</p>
+              )}
             </div>
 
             <p className="text-lg font-bold text-red-100 max-w-xl mx-auto leading-relaxed">

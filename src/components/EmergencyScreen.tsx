@@ -143,6 +143,12 @@ export const EmergencyScreen: React.FC<EmergencyScreenProps> = ({ incident, isCo
           <p className="text-[11px] text-red-200">
             {point ? `Assembly area: ${point.name}${point.note ? `. ${point.note}` : ''}` : 'Follow staff directions to a safe area.'}
           </p>
+          {showRoutes && message.accessibleAlternative && (
+            <p className="text-[11px] font-bold text-red-100">
+              Step-free: {message.accessibleAlternative.name}
+              {message.accessibleAlternative.note ? `. ${message.accessibleAlternative.note}` : ''}
+            </p>
+          )}
         </div>
 
         {/* Divider */}
