@@ -85,6 +85,17 @@ echo
 echo "== browsers"
 (cd "$ROOT/e2e" && REPORT_DIR="$OUT/playwright-report" npx playwright test ${PLAYWRIGHT_ARGS:-})
 
+echo "== control-room state survives replacement, backup and restore"
+cr_sum() { dc exec -T control-room sh -c 'sha256sum /data/cctv_device_slots.json /data/camera_calibrations.json'; }
+before=$(cr_sum)
+dc cp control-room:/data "$WORK/control-room-backup"
+dc up -d --force-recreate --no-deps --wait control-room
+[ "$(cr_sum)" = "$before" ] || { echo "control-room state changed when the container was replaced"; exit 1; }
+dc exec -T control-room sh -c 'echo "{}" > /data/camera_calibrations.json'
+dc cp "$WORK/control-room-backup/camera_calibrations.json" control-room:/data/camera_calibrations.json
+[ "$(cr_sum)" = "$before" ] || { echo "control-room state did not come back from the backup"; exit 1; }
+echo "$before" | tee "$OUT/control-room-state.txt"
+
 echo "== restore drill"
 node "$ROOT/e2e/restore-drill.mjs" | tee "$OUT/restore-drill.log"
 

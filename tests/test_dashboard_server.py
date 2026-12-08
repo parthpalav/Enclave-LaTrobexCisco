@@ -396,6 +396,9 @@ def test_a_stale_feed_shows_no_signal_instead_of_the_last_picture():
         camera_id = "stale_cam"
         last_frame_time = time.time() - 60
 
+        def state(self):
+            return "capture_lost"
+
         def get_stream_frame_with_seq(self):
             return 1, np.zeros((10, 10, 3), np.uint8)
 
@@ -409,3 +412,95 @@ def test_a_stale_feed_shows_no_signal_instead_of_the_last_picture():
         assert img.shape[:2] == (360, 640)
     finally:
         dashboard_server.camera_manager.workers.pop("stale_cam", None)
+
+
+def test_capture_and_inference_freshness_are_judged_once_and_separately():
+    worker = mcm.CameraWorker.__new__(mcm.CameraWorker)
+    now = time.time()
+    worker.lock = __import__("threading").Lock()
+    worker.frame_arrival_times = worker.frame_processed_times = __import__("collections").deque()
+    worker.frames_received = worker.frames_processed = worker.frames_dropped = 0
+    worker.started_at, worker.last_frame_time, worker.last_processed_time = now, now, 0.0
+    assert worker.state(now) == "starting"
+    worker.last_processed_time = now
+    assert worker.state(now) == "live" and worker.get_health()["status"] == "LIVE"
+    # Frames keep arriving, inference stopped: stalled, and health and stream both say so.
+    worker.last_processed_time = now - 10
+    assert worker.state(now) == "inference_stalled"
+    assert worker.get_health()["state"] == "inference_stalled" and worker.get_health()["status"] == "STALE"
+    worker.last_frame_time = now - 10
+    assert worker.state(now) == "capture_lost"
+    worker.last_frame_time, worker.last_processed_time, worker.started_at = now, 0.0, now - 10
+    assert worker.state(now) == "inference_stalled", "a first frame that never finishes is a stall"
+
+
+def test_a_stalled_detector_is_labelled_on_the_live_picture():
+    import dashboard_server
+
+    class Worker:
+        camera_id = "stalled_cam"
+        last_frame_time = time.time()
+
+        def state(self):
+            return "inference_stalled"
+
+        def get_stream_frame_with_seq(self):
+            return 1, np.full((240, 320, 3), 200, np.uint8)
+
+    worker = Worker()
+    dashboard_server.camera_manager.workers["stalled_cam"] = worker
+    try:
+        chunk = next(dashboard_server.generate_camera_stream(worker))
+        img = cv2.imdecode(np.frombuffer(chunk.split(b"\r\n\r\n", 1)[1][:-2], np.uint8), cv2.IMREAD_COLOR)
+        assert img.shape[:2] == (240, 320) and img[32, 160, 2] > 100 > img[32, 160, 0], "red banner on top"
+    finally:
+        dashboard_server.camera_manager.workers.pop("stalled_cam", None)
+
+
+def test_the_control_room_does_not_open_cameras_crowdvision_owns(client, monkeypatch):
+    import dashboard_server
+
+    monkeypatch.setattr(dashboard_server, "PULL_CAMERAS", False)
+    res = client.post('/api/add_camera', json={"camera_id": "door", "name": "Door", "source": "rtsp://10.0.0.5/s1"})
+    assert res.status_code == 409 and "CrowdVision" in res.get_json()["error"]
+    monkeypatch.setattr(dashboard_server, "PULL_CAMERAS", True)
+    monkeypatch.setattr(dashboard_server, "ALLOWED_STREAM_HOSTS", {"10.0.0.5"})
+    res = client.post('/api/add_camera', json={"camera_id": "door", "name": "Door", "source": "rtsp://evil.example/s1"})
+    assert res.status_code == 409 and "ALLOWED_STREAM_HOSTS" in res.get_json()["error"]
+    assert "door" not in dashboard_server.camera_manager.workers
+
+
+def test_slots_and_calibrations_live_in_the_state_dir_and_survive_a_restart(tmp_path, monkeypatch):
+    import json
+
+    import state_store
+
+    bundled = tmp_path / "app-data"
+    bundled.mkdir()
+    (bundled / "camera_calibrations.json").write_text(json.dumps({"lobby": {
+        "src_points": [[0, 0], [640, 0], [640, 480], [0, 480]], "dst_points": [[0, 0], [1, 0], [1, 1], [0, 1]]}}))
+    monkeypatch.setattr(state_store, "BUNDLED_DIR", str(bundled))
+    monkeypatch.setenv("CONTROL_ROOM_STATE_DIR", str(tmp_path / "volume"))
+
+    # First start on the volume: the shipped calibration is copied there, not lost.
+    path = state_store.state_file("camera_calibrations.json")
+    assert path == str(tmp_path / "volume" / "camera_calibrations.json")
+    import homography
+    cal = homography.HomographyCalibrator(path)
+    assert cal.is_calibrated("lobby")
+    assert cal.set_calibration("door", [[0, 0], [10, 0], [10, 10], [0, 10]], [[0, 0], [1, 0], [1, 1], [0, 1]])
+    assert homography.HomographyCalibrator(path).is_calibrated("door"), "a restart keeps the new calibration"
+
+    # Slot assignments: saved on the volume and read back by a fresh process.
+    slots = state_store.state_file("cctv_device_slots.json")
+    monkeypatch.setattr(mcm, "_SLOT_REGISTRY_FILE", slots)
+    mcm.get_or_assign_zone("gate")
+    assert mcm._load_camera_zones()["gate"]["slot"] == mcm.CAMERA_ZONES["gate"]["slot"]
+
+    # A damaged file is kept aside for recovery and never overwritten by an empty setup.
+    open(slots, "w").write("{not json")
+    assert mcm._load_camera_zones() == {}
+    kept = [p for p in os.listdir(tmp_path / "volume") if p.startswith("cctv_device_slots.json.bad-")]
+    assert kept and open(tmp_path / "volume" / kept[0]).read() == "{not json"
+    open(path, "w").write("")
+    assert homography.HomographyCalibrator(path).calibrations == {}

@@ -66,6 +66,11 @@ services:
     environment:
       REQUIRE_CAMERA_TOKENS: "1"
       CAMERA_TOKEN_FILE: /data/camera_tokens.json
+      # Slot assignments and floor calibrations, on the backed-up volume with the tokens.
+      CONTROL_ROOM_STATE_DIR: /data
+      # CrowdVision owns every physical camera; the control room only takes frames pushed by
+      # enrolled nodes, so one source is never opened by two services.
+      PULL_CAMERAS: "0"
       CAMERA_TOKENS: ${CAMERA_TOKENS:-}
     volumes:
       - control-room-data:/data

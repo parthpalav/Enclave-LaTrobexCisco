@@ -509,7 +509,12 @@ async def persistence_loop(
                 elif cam in in_alert and storage.below_rearm_threshold(payload):
                     transition = "close"
                 # The sample and its alert change commit together; a failure retries both.
-                if not await storage.save_sample(payload, transition):
+                saved = await storage.save_sample(payload, transition)
+                if manager._pipelines.get(cam) is not pipeline:  # noqa: SLF001
+                    # Removed or replaced while this frame was in flight: its cache write must not
+                    # bring a retired camera back. The sample itself is real history and is kept.
+                    await storage.drop_cached_latest(cam)
+                if not saved:
                     not_stored(stats, cam, key)
                     continue
                 last_saved[cam] = key

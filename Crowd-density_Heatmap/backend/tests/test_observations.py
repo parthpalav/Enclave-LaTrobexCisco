@@ -298,3 +298,24 @@ def test_source_fingerprint_names_the_stream_not_its_password():
     assert a == source_fingerprint(" rtsp://user:new@10.0.0.5/stream1 ")
     assert a != source_fingerprint("rtsp://user:old@10.0.0.6/stream1")
     assert source_fingerprint("0") != source_fingerprint("1") and len(a) == 16
+
+
+@pytest.mark.asyncio
+async def test_a_frame_in_flight_when_its_camera_is_removed_does_not_bring_it_back():
+    pipeline = TickingPipeline()
+    manager = type("M", (), {"_pipelines": {"cam-obs": pipeline}})()
+    storage = StubStorage()
+    dropped = []
+
+    async def save_while_removed(payload, transition=None):
+        manager._pipelines.pop("cam-obs", None)  # the operator removes it mid-write
+        storage.calls.append((payload["observation_key"], transition))
+        return True
+
+    async def drop_cached_latest(cam):
+        dropped.append(cam)
+
+    storage.save_sample = save_while_removed
+    storage.drop_cached_latest = drop_cached_latest
+    await _run(manager, storage, 1.3)
+    assert len(storage.calls) == 1 and dropped == ["cam-obs"]

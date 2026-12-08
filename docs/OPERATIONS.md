@@ -62,7 +62,7 @@ CI runs it on every pull request (job "Release check") and keeps `release-eviden
   - Each backup is `crowdshield-<time>/` with mode 700, files 600, and a `manifest.json` (format 1, venue, revision, SHA-256, size, mode). It appears only once it is complete. `--keep N` deletes all but the newest N.
   - Run it before and after every drill, and daily during a pilot.
 - **CrowdVision**: `dc exec postgres pg_dump -U crowdvision crowdvision > crowdvision-$(date +%F).sql`
-- **Control room**: camera tokens and calibrations live in the `control-room-data` volume. `docker cp` `/data` out of the container.
+- **Control room**: camera tokens, slot assignments (`cctv_device_slots.json`) and floor calibrations (`camera_calibrations.json`) live in the `control-room-data` volume (`CONTROL_ROOM_STATE_DIR=/data`). `docker cp` `/data` out of the container. On first start after an upgrade, the slot and calibration files shipped in the image seed the volume; after that the volume wins. A damaged file is moved aside as `<name>.bad-<time>` and never overwritten, so it can be repaired and copied back.
 
 To restore the relay:
 
@@ -104,6 +104,7 @@ Measured 2026-12-08 on a laptop SSD with a scratch deployment: a backup taken wh
 - **Remove a camera**: remove it in the control room (`POST /control-room/api/remove_camera`). This also revokes its token, so a sender that keeps uploading gets `401 revoked`. It stays out until an operator enrolls it again.
 - **Inventory**: `GET /control-room/api/camera_tokens` shows each device, when it enrolled, and whether it is revoked or seeded.
 - **Headless nodes**: they use `CAMERA_TOKENS`. A rotation or revocation saved in the token file always beats the seed after a restart.
+- **Capture owner**: CrowdVision opens every physical camera. In Compose the control room has `PULL_CAMERAS=0`, so it refuses to open a device or stream itself and only takes frames pushed by enrolled nodes. Its views are evaluation views: the counts on `/control-room` are not the ones the relay uses. When it does pull (local development), it applies the same `ALLOWED_STREAM_HOSTS`. Its stream shows NO SIGNAL when frames stop and a DETECTION STALLED banner when frames arrive but nothing is counted; `/api/analytics` reports the same `state` per camera.
 - **Network cameras**: their host must be in `ALLOWED_STREAM_HOSTS`. Passwords in stream URLs are kept out of logs and API responses.
 
 ## 6. Credential rotation

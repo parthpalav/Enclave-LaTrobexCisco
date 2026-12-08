@@ -3,13 +3,12 @@ import cv2
 import time
 import threading
 import queue
-import json
-import os
 import numpy as np
 from collections import deque
 from typing import Dict, List, Any, Optional, Tuple
 from config import load_config, PipelineConfig
 from pipeline import CrowdFlowPipeline
+from state_store import read_json, state_file, write_json
 
 
 def cosine_similarity(a: List[float], b: List[float]) -> float:
@@ -91,21 +90,16 @@ _DEVICE_SLOTS = [
 ]
 CAMERA_ZONES: Dict[str, dict] = {}
 _zone_lock = threading.Lock()
-_SLOT_REGISTRY_FILE = os.path.join(
-    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-    "data",
-    "cctv_device_slots.json",
-)
+_SLOT_REGISTRY_FILE = state_file("cctv_device_slots.json")
 
 
 def _load_camera_zones() -> Dict[str, dict]:
     """Load stable CCTV slot assignments without trusting malformed registry data."""
-    if not os.path.exists(_SLOT_REGISTRY_FILE):
+    saved = read_json(_SLOT_REGISTRY_FILE, lambda d: isinstance(d, dict) and isinstance(d.get("slots"), dict))
+    if saved is None:
         return {}
     try:
-        with open(_SLOT_REGISTRY_FILE, "r", encoding="utf-8") as handle:
-            saved = json.load(handle)
-        slots_by_id = saved.get("slots", {})
+        slots_by_id = saved["slots"]
         valid_slots = {slot["slot"]: slot for slot in _DEVICE_SLOTS}
         result = {}
         for camera_id, slot in slots_by_id.items():
@@ -118,11 +112,7 @@ def _load_camera_zones() -> Dict[str, dict]:
 
 
 def _save_camera_zones() -> None:
-    os.makedirs(os.path.dirname(_SLOT_REGISTRY_FILE), exist_ok=True)
-    temporary_path = _SLOT_REGISTRY_FILE + ".tmp"
-    with open(temporary_path, "w", encoding="utf-8") as handle:
-        json.dump({"version": 1, "slots": CAMERA_ZONES}, handle, indent=2)
-    os.replace(temporary_path, _SLOT_REGISTRY_FILE)
+    write_json(_SLOT_REGISTRY_FILE, {"version": 1, "slots": CAMERA_ZONES})
 
 
 CAMERA_ZONES.update(_load_camera_zones())
@@ -262,6 +252,7 @@ class CameraWorker(threading.Thread):
         self.stream_seq = 0  # bumps on every new frame, so streams never resend an old one
         self.last_frame_time: float = time.time()   # updated every frame received
         self.last_processed_time: float = 0.0
+        self.started_at: float = time.time()
         self.frames_received: int = 0
         self.frames_processed: int = 0
         self.frames_dropped: int = 0
@@ -393,15 +384,27 @@ class CameraWorker(threading.Thread):
         elapsed = timestamps[-1] - timestamps[0]
         return round((len(timestamps) - 1) / elapsed, 1) if elapsed > 1e-3 else 0.0
 
+    def state(self, now: Optional[float] = None) -> str:
+        """'live', 'starting', 'capture_lost' or 'inference_stalled'. The stream, the health
+        report and the counts all use this one answer, so they can never disagree."""
+        now = time.time() if now is None else now
+        if now - self.last_frame_time > STALE_RESULT_SEC:
+            return "capture_lost"
+        since = self.last_processed_time or self.started_at
+        if now - since <= STALE_RESULT_SEC:
+            return "live" if self.last_processed_time else "starting"
+        return "inference_stalled"
+
     def get_health(self) -> Dict[str, Any]:
         """Snapshot transport and inference health for the control-room UI."""
         with self.lock:
             now = time.time()
             age = now - self.last_frame_time
             processed_age = now - self.last_processed_time if self.last_processed_time else None
-            live = age <= STALE_RESULT_SEC and processed_age is not None and processed_age <= STALE_RESULT_SEC
+            state = self.state(now)
             return {
-                "status": "LIVE" if live else "STALE",
+                "status": "LIVE" if state == "live" else "STALE",
+                "state": state,
                 "last_processed_age_sec": round(processed_age, 1) if processed_age is not None else None,
                 "last_frame_age_sec": round(age, 1),
                 "input_fps": self._rate(self.frame_arrival_times),
