@@ -22,6 +22,8 @@ services:
   relay:
     build: { context: .., dockerfile: deploy/Dockerfile.web }
     restart: unless-stopped
+    # The relay exits within about a second of SIGTERM and removes its data lock on the way out.
+    stop_grace_period: 10s
     environment:
       OPERATOR_PASSWORD: ${OPERATOR_PASSWORD:?set OPERATOR_PASSWORD}
       OPERATOR_ACCOUNTS: ${OPERATOR_ACCOUNTS:-}
@@ -50,6 +52,7 @@ services:
       REQUIRE_DATABASE: "true"
       ALLOWED_STREAM_HOSTS: ${ALLOWED_STREAM_HOSTS:-[]}
       CAMERA_INTENT_FILE: /app/state/camera_intents.json
+      # History is kept until the venue approves a retention period, e.g. ANALYTICS_RETENTION_DAYS: "30"
     volumes:
       - ../data:/app/data:ro   # recorded clips the API may open
       - crowdvision-state:/app/state   # camera removals not yet in the database survive a restart

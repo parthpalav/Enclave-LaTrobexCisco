@@ -42,6 +42,17 @@ Run these after every deploy, restart or restore:
 
 The relay health check returns 503 when the data volume cannot take a synced write, or when audit entries cannot be appended. Do not run a live incident while it is 503.
 
+### Release check (before promoting a build)
+
+`scripts/release-check.sh` builds the six services in a throwaway Compose project (`deploy/compose.ci.yaml` on top of `compose.yaml`: loopback port 8443, live alerts forced off, a venue copy with a 20 s all-clear, random secrets). It then:
+
+1. writes `release-evidence/release-manifest.json`: the commit, whether the tree was clean, every service's image id, and SHA-256 of the resolved Compose config, the Caddyfile and `venue.json`
+2. checks HTTPS with Caddy's own local CA, plus relay and CrowdVision health
+3. runs `e2e/release.spec.ts` in Chromium, Firefox and WebKit: sign-in, earthquake drill, evacuate, relay outage and recovery, keyboard End drill, all-clear expiry on phones with clocks 10 min fast and slow, late joins, and live screens that stay idle throughout
+4. runs `e2e/restore-drill.mjs`: a backup, then restores killed from outside just before the state file is installed (with the staged copy damaged and intact), `--recover`, a clean rollback, and refusal of an old `id:key` display list and the `985102e` venue file
+
+CI runs it on every pull request (job "Release check") and keeps `release-evidence/` as an artifact. Staging evidence must come from the images you will promote: compare their ids with the manifest. Locally: `cd e2e && npm ci && npx playwright install`, then `scripts/release-check.sh`. `KEEP_STACK=1` leaves the stack up; `PLAYWRIGHT_ARGS="--project chromium"` picks browsers. Playwright's Firefox does not start on macOS 27, so run Firefox in the `mcr.microsoft.com/playwright` image or rely on CI.
+
 ## 4. Backup and restore
 
 - **Relay**: incident state, audit log, sign-outs and enrolled-screen sessions, in the `relay-data` volume.
@@ -86,6 +97,8 @@ Measured 2026-12-08 on a laptop SSD with a scratch deployment: a backup taken wh
 - **Enroll a phone or laptop**: open `/control-room/phone` while signed in. It gets its own token.
 - **Rotate a token**: enroll the same camera id again. The old token stops working immediately.
 - **Retire a CrowdVision camera** (`POST /api/v1/camera/remove`): it stops at once. The answer comes only after the removal is saved, in PostgreSQL or, while the database is down, in `CAMERA_INTENT_FILE` (the `crowdvision-state` volume), which is replayed when the database returns, across restarts too. `503` means it could not be saved anywhere: retry.
+- **Stored samples**: CrowdVision keeps one sample per camera every few seconds, by design. Each has a key `camera:generation:frame`; a camera start or replacement is a new generation. A retry or a replay after restart never stores a sample twice, and an alert episode records the samples that opened and closed it. `/api/v1/health` → `observations` shows, per camera, frames processed in this generation, samples saved, and `lost`: samples it tried to store that a newer frame replaced before the database answered. Recorded files (`source_kind: file`) are stored but never open or close an alert.
+- **Retention**: history is kept until the venue approves a period. Add `ANALYTICS_RETENTION_DAYS: "30"` (or the approved number) to the `crowdvision` environment in `deploy/compose.yaml` to delete samples, heatmap snapshots and closed alert episodes older than that, checked hourly. Open episodes are never deleted.
 - **CrowdVision readiness**: `/api/v1/health` is `ok` only when every enabled saved camera is `streaming` (a fresh frame captured and processed). `cameras` shows each one's state, and `camera_errors` shows why one could not start. A source missing at boot is retried every 10 s.
 - **Remove a camera**: remove it in the control room (`POST /control-room/api/remove_camera`). This also revokes its token, so a sender that keeps uploading gets `401 revoked`. It stays out until an operator enrolls it again.
 - **Inventory**: `GET /control-room/api/camera_tokens` shows each device, when it enrolled, and whether it is revoked or seeded.
@@ -167,5 +180,4 @@ These numbers measure the relay's own cost, including the synced disk write behi
 
 - Field tests on the venue network, with real billboards and phones.
 - Crowd counts calibrated against labelled footage from the venue's cameras.
-- Receipts that survive a relay restart (today they reset).
 - An outside review of the venue file and wording by the venue's safety officer.
