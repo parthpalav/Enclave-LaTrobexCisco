@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import threading
 import time
+import uuid
 from dataclasses import asdict
 
 import cv2
@@ -121,6 +122,10 @@ class CameraPipeline:
         # keep delivering frames while the model fails, or stop while the last
         # processed frame is still on screen.
         self._started_at: float | None = None
+        # Each pipeline is one generation of its camera; a replacement or restart starts a new one,
+        # so (camera, generation, seq) names every processed frame exactly once.
+        self.generation = uuid.uuid4().hex[:12]
+        self._seq = 0
         self._last_capture_at: float | None = None
         self._last_processed_at: float | None = None
         self._last_error: str | None = None
@@ -247,8 +252,12 @@ class CameraPipeline:
         # applies to disk/DB writes, handled in the storage layer).
         raw_jpeg = encode_jpeg(frame, self.settings.jpeg_quality)
 
+        self._seq += 1
         payload = {
             "camera_id": self.camera_id,
+            "generation": self.generation,
+            "seq": self._seq,
+            "observation_key": f"{self.camera_id}:{self.generation}:{self._seq}",
             "timestamp": result.timestamp,
             # When the frame was read, as opposed to when inference finished.
             "captured_at": captured_at if captured_at is not None else result.timestamp,

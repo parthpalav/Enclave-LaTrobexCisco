@@ -121,6 +121,11 @@ class HealthOut(BaseModel):
     storage_write_failures: int = 0
     cameras_restored: bool = True
     pending_camera_changes: int = 0
-    # Each required (enabled, saved) camera: "streaming" once a fresh frame was captured and processed.
+    # Each required (enabled, saved) camera: "streaming" once a fresh frame was captured and
+    # processed.
     cameras: dict[str, str] = {}
     camera_errors: dict[str, str] = {}
+    # Per camera: generation, processed (frames in this generation), saved, lost. The loop
+    # stores one sample per period on purpose; "lost" are samples it tried to store that a
+    # newer frame overwrote.
+    observations: dict[str, dict] = {}

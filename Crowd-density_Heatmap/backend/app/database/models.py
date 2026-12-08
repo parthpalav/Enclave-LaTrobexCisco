@@ -70,6 +70,10 @@ class FrameAnalytics(Base):
     fps: Mapped[float] = mapped_column(Float, default=0.0)
     # device, network or file, so history never mixes recordings with live coverage unmarked.
     source_kind: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    # camera:generation:seq of the processed frame. Unique (index made in migrations), so a retry
+    # after a commit whose answer was lost, or a replay after restart, can not store it twice.
+    observation_key: Mapped[str | None] = mapped_column(String(96), nullable=True)
+    generation: Mapped[str | None] = mapped_column(String(32), nullable=True)
 
     camera: Mapped[Camera] = relationship(back_populates="analytics")
 
@@ -110,5 +114,8 @@ class Alert(Base):
     people_count: Mapped[int] = mapped_column(Integer, default=0)
     max_density: Mapped[float] = mapped_column(Float, default=0.0)
     acknowledged: Mapped[bool] = mapped_column(Boolean, default=False)
+    # The samples that opened and closed this episode, written in the same transaction as them.
+    opened_observation: Mapped[str | None] = mapped_column(String(96), nullable=True)
+    closed_observation: Mapped[str | None] = mapped_column(String(96), nullable=True)
 
     camera: Mapped[Camera] = relationship(back_populates="alerts")

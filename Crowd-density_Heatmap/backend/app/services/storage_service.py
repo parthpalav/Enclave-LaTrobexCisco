@@ -18,7 +18,7 @@ import os
 import time
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import select, update
+from sqlalchemy import delete, select, update
 
 from app.core.config import Settings, get_settings
 from app.core.logger import get_logger
@@ -46,6 +46,9 @@ class StorageService:
         self._db_ok = True
         self._db_warned = False
         self.write_failures = 0  # analytics rows that could not be written (reported by /health)
+        # Per camera: the persistence loop keeps one sample per period on purpose. "lost" counts
+        # samples it tried to store that were overwritten by a newer frame before a write landed.
+        self.observations: dict[str, dict] = {}
         self._redis_warned = False
         # Camera changes the database has not recorded yet: camera id -> record to upsert,
         # or False to disable. Saved by reconcile() once the database answers.
@@ -53,7 +56,8 @@ class StorageService:
         self.pending: dict[str, dict | bool] = self._load_pending()
         self.schema_ready = False
         self.cameras_restored = False
-        # Enabled saved cameras that must be streaming for the engine to be ready, and why any is not.
+        # Enabled saved cameras that must be streaming for the engine to be ready, and why any
+        # is not.
         self.required: set[str] = set()
         self.restore_errors: dict[str, str] = {}
 
@@ -117,7 +121,9 @@ class StorageService:
         except FileNotFoundError:
             return {}
         except (OSError, ValueError) as exc:
-            logger.error("Could not read saved camera changes %s: %s", self.settings.camera_intent_file, exc)
+            logger.error(
+                "Could not read saved camera changes %s: %s", self.settings.camera_intent_file, exc
+            )
             return {}
 
     def save_pending(self) -> bool:
@@ -255,8 +261,17 @@ class StorageService:
         if not self._db_available():
             return False
         cam = payload["camera_id"]
+        key = payload.get("observation_key")
         try:
             async with SessionLocal() as session:
+                # Already stored: an earlier commit landed but its answer was lost, or a restart
+                # replayed the sample. That commit carried the alert change too, so this is done.
+                if key and await session.scalar(
+                    select(models.FrameAnalytics.id).where(
+                        models.FrameAnalytics.observation_key == key
+                    )
+                ):
+                    return True
                 session.add(
                     models.FrameAnalytics(
                         camera_id=cam,
@@ -270,6 +285,8 @@ class StorageService:
                         movement_index=payload.get("movement_index", 0.0),
                         fps=payload.get("fps", 0.0),
                         source_kind=payload.get("source_kind"),
+                        observation_key=key,
+                        generation=payload.get("generation"),
                     )
                 )
                 alert = self._alert_for(payload) if transition == "open" else None
@@ -279,7 +296,7 @@ class StorageService:
                     await session.execute(
                         update(models.Alert)
                         .where(models.Alert.camera_id == cam, models.Alert.cleared_at.is_(None))
-                        .values(cleared_at=datetime.now(UTC))
+                        .values(cleared_at=datetime.now(UTC), closed_observation=key)
                     )
                 await session.commit()
             if alert is not None:
@@ -342,6 +359,32 @@ class StorageService:
             self._note_db_error(exc)
             raise StorageUnavailable(str(exc)) from exc
 
+    async def purge_history(self, now: datetime | None = None) -> int | None:
+        """Delete history older than the approved retention period; open episodes always stay.
+
+        Returns rows deleted, or None when no period is set or the database is unavailable.
+        """
+        days = self.settings.analytics_retention_days
+        if not days or not self._db_available():
+            return None
+        cutoff = (now or datetime.now(UTC)) - timedelta(days=days)
+        try:
+            async with SessionLocal() as session:
+                deleted = 0
+                for stmt in (
+                    delete(models.FrameAnalytics).where(models.FrameAnalytics.timestamp < cutoff),
+                    delete(models.HeatmapHistory).where(models.HeatmapHistory.timestamp < cutoff),
+                    delete(models.Alert).where(
+                        models.Alert.cleared_at.is_not(None), models.Alert.cleared_at < cutoff
+                    ),
+                ):
+                    deleted += (await session.execute(stmt)).rowcount or 0
+                await session.commit()
+            return deleted
+        except Exception as exc:  # noqa: BLE001
+            self._note_db_error(exc)
+            return None
+
     # ------------------------------------------------------------------ #
     # Alerts
     # ------------------------------------------------------------------ #
@@ -381,6 +424,7 @@ class StorageService:
             message=f"Crowd threshold exceeded: {people} people (≥{threshold})",
             people_count=people,
             max_density=payload.get("max_density", 0.0),
+            opened_observation=payload.get("observation_key"),
         )
 
     async def list_alerts(self, camera_id: str | None = None, limit: int = 100):
@@ -418,10 +462,16 @@ async def persistence_loop(
     settings = storage.settings
     period = max(0.5, settings.analytics_persist_interval / max(1, settings.target_fps))
     logger.info("Persistence loop started (every %.2fs)", period)
-    last_saved: dict[str, float] = {}
+    last_saved: dict[str, str] = {}
+    unsaved: dict[str, str] = {}  # newest sample per camera that is not stored yet
     # Open episodes come from the database, so a restart does not alert again for the same one.
     # Until the database answers, samples only refresh the cache and stay queued for saving.
     in_alert: set[str] | None = None
+
+    def not_stored(stats: dict, cam: str, key: str) -> None:
+        if unsaved.get(cam) not in (None, key):
+            stats["lost"] += 1  # the previous unsaved sample was overwritten before it was stored
+        unsaved[cam] = key
 
     while not stop_event.is_set():
         try:
@@ -432,9 +482,12 @@ async def persistence_loop(
                 if not payload:
                     continue
                 cam = payload["camera_id"]
+                key = payload.get("observation_key") or f"{cam}:{payload.get('timestamp')}"
                 # A frozen feed republishes the same sample; store each sample once.
-                if last_saved.get(cam) == payload.get("timestamp"):
+                if last_saved.get(cam) == key:
                     continue
+                stats = storage.observations.setdefault(cam, {"saved": 0, "lost": 0})
+                stats.update(generation=payload.get("generation"), processed=payload.get("seq"))
                 status = pipeline.snapshot_status()
                 payload = {
                     **payload,
@@ -443,18 +496,26 @@ async def persistence_loop(
                 }
                 if in_alert is None:
                     await storage.cache_latest(payload)
+                    not_stored(stats, cam, key)
                     continue
                 # One alert per episode: open on entering, re-arm only once the scene drops
-                # below 80% of the threshold (hysteresis).
+                # below 80% of the threshold (hysteresis). Recordings are history, never a live
+                # episode.
                 transition = None
-                if storage.exceeds_alert_threshold(payload) and cam not in in_alert:
+                if payload.get("source_kind") == "file":
+                    pass
+                elif storage.exceeds_alert_threshold(payload) and cam not in in_alert:
                     transition = "open"
                 elif cam in in_alert and storage.below_rearm_threshold(payload):
                     transition = "close"
                 # The sample and its alert change commit together; a failure retries both.
                 if not await storage.save_sample(payload, transition):
+                    not_stored(stats, cam, key)
                     continue
-                last_saved[cam] = payload.get("timestamp")
+                last_saved[cam] = key
+                stats["saved"] += 1
+                if unsaved.pop(cam, key) != key:
+                    stats["lost"] += 1
                 if transition == "open":
                     in_alert.add(cam)
                 elif transition == "close":
@@ -526,14 +587,19 @@ async def reconcile(manager: CameraManager, storage: StorageService) -> bool:
                 logger.info("Restored camera '%s'", cam.camera_id)
             except Exception as exc:  # noqa: BLE001 - one bad camera must not block the rest
                 if storage.restore_errors.get(cam.camera_id) != str(exc):
-                    logger.warning("Could not restore camera '%s' (retrying): %s", cam.camera_id, exc)
+                    logger.warning(
+                        "Could not restore camera '%s' (retrying): %s", cam.camera_id, exc
+                    )
                 storage.restore_errors[cam.camera_id] = str(exc)
     storage.cameras_restored = True
     return True
 
 
 def camera_readiness(manager: CameraManager, storage: StorageService) -> dict[str, str]:
-    """State of each required camera. Ready means "streaming": a fresh frame captured and processed."""
+    """State of each required camera.
+
+    Ready means "streaming": a fresh frame captured and processed.
+    """
     states = {}
     for cam_id in sorted(storage.required):
         pipeline = manager.get_optional(cam_id)
@@ -547,9 +613,16 @@ def camera_readiness(manager: CameraManager, storage: StorageService) -> dict[st
 async def reconcile_loop(
     manager: CameraManager, storage: StorageService, stop_event: asyncio.Event, period: float = 10.0
 ) -> None:
+    last_purge = 0.0
     while not stop_event.is_set():
         try:
             await reconcile(manager, storage)
+            if time.monotonic() - last_purge >= 3600:
+                deleted = await storage.purge_history()
+                if deleted is not None:
+                    last_purge = time.monotonic()
+                    if deleted:
+                        logger.info("Retention: deleted %d history rows", deleted)
         except Exception:  # noqa: BLE001
             logger.exception("Storage reconcile failed")
         try:

@@ -174,16 +174,19 @@ async def remove_camera(
         if not running and not persisted and not storage.has_pending(cam_id):
             raise HTTPException(status.HTTP_404_NOT_FOUND, "Camera not found")
     await storage.drop_cached_latest(cam_id)
-    # Durable: in the database, or in the on-disk intent file that is replayed when the database returns.
+    # Durable: in the database, or in the on-disk intent file that is replayed when the
+    # database returns.
     durable = persisted or storage.pending.get(cam_id) is False or (
-        isinstance(storage.pending.get(cam_id), dict) and storage.pending[cam_id].get("enabled") is False
+        isinstance(storage.pending.get(cam_id), dict)
+        and storage.pending[cam_id].get("enabled") is False
     )
     if durable and not persisted:
         durable = storage.save_pending()
     if not durable:
         raise HTTPException(
             status.HTTP_503_SERVICE_UNAVAILABLE,
-            "Camera stopped, but the removal could not be saved anywhere; a restart would bring it back. Retry.",
+            "Camera stopped, but the removal could not be saved anywhere; "
+            "a restart would bring it back. Retry.",
         )
     result = {"status": "removed", "camera_id": cam_id, "persisted": persisted, "durable": True}
     if not persisted:

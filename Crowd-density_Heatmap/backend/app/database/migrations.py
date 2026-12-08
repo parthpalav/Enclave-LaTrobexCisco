@@ -15,6 +15,15 @@ MIGRATIONS: list[tuple[int, str, str, str]] = [
     (1, "cameras", "crowd_thresholds", "JSON"),
     (2, "alerts", "cleared_at", "TIMESTAMP WITH TIME ZONE"),
     (3, "frame_analytics", "source_kind", "VARCHAR(16)"),
+    (4, "frame_analytics", "observation_key", "VARCHAR(96)"),
+    (5, "frame_analytics", "generation", "VARCHAR(32)"),
+    (6, "alerts", "opened_observation", "VARCHAR(96)"),
+    (7, "alerts", "closed_observation", "VARCHAR(96)"),
+]
+# Rows saved before version 4 have no key; NULLs never collide in a unique index.
+INDEXES = [
+    "CREATE UNIQUE INDEX IF NOT EXISTS uq_frame_analytics_observation"
+    " ON frame_analytics (observation_key)",
 ]
 
 
@@ -31,4 +40,6 @@ def migrate(conn: Connection) -> list[int]:
             conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {column} {sql_type}"))
         conn.execute(text("INSERT INTO schema_migrations (version) VALUES (:v)"), {"v": version})
         applied.append(version)
+    for sql in INDEXES:
+        conn.execute(text(sql))
     return applied

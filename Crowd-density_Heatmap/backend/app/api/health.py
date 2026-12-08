@@ -30,7 +30,8 @@ async def health(
     With REQUIRE_DATABASE=true a degraded engine answers 503, so a deployment can wait on it.
     """
     cameras = camera_readiness(manager, storage)
-    # Ready only when every required camera is streaming; a missing or stalled source keeps it degraded.
+    # Ready only when every required camera is streaming; a missing or stalled source keeps it
+    # degraded.
     ready = storage.ready and all(state == "streaming" for state in cameras.values())
     if not ready and settings.require_database:
         response.status_code = 503
@@ -46,5 +47,6 @@ async def health(
         pending_camera_changes=len(storage.pending),
         cameras=cameras,
         camera_errors=dict(storage.restore_errors),
+        observations={cam: dict(stats) for cam, stats in storage.observations.items()},
         uptime_seconds=round(time.time() - _START_TIME, 1),
     )

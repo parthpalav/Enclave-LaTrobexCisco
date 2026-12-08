@@ -119,6 +119,7 @@ class FrozenPipeline:
 class CountingStorage:
     def __init__(self):
         self.settings = Settings(analytics_persist_interval=1, target_fps=100)
+        self.observations = {}
         self.saved = 0
         self.alerts = 0
         self.cached = 0
