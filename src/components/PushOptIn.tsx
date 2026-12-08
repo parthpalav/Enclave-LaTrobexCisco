@@ -44,7 +44,7 @@ export const PushOptIn: React.FC<{ audience: 'live' | 'drill' }> = ({ audience }
       // Re-send on every visit: the relay may have been restored, or this phone moved to the other channel.
       const saved = await post('subscriptions', { subscription: sub.toJSON(), audience }).catch(() => null);
       if (!cancelled) setState(saved?.ok ? 'on' : 'failed');
-    })().catch(() => !cancelled && setState('failed'));
+    })().catch(() => !cancelled && setState('unavailable')); // e.g. the worker can not register here: offer nothing
     return () => {
       cancelled = true;
     };

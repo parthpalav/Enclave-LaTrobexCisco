@@ -71,13 +71,26 @@ function startCameraPoll({ baseUrl, cameraId, crowd, logger, intervalMs = 2000, 
 }
 
 /** Random demo numbers, always labelled as simulated and never shown as live. */
-function startSimulation({ crowd, venue, intervalMs = 3000 }) {
-  const tick = () =>
+/**
+ * Demo crowd for drills (SIMULATE_CROWD=1). It fills from 35% to 110% of capacity over fillMs, so the level
+ * passes WARNING and DANGER by itself; while a drill is evacuating it empties twice as fast toward 5%, then
+ * refills. Screens label it simulated, and live screens never get it.
+ */
+function startSimulation({ crowd, venue, store = null, intervalMs = 3000, fillMs = 90_000, random = Math.random }) {
+  const cap = crowd.current().capacity || venue.capacity; // the camera's coverage area, which the level is judged on
+  const step = (cap * 0.75) / (fillMs / intervalMs);
+  let level = cap * 0.35;
+  const tick = () => {
+    const drill = store?.current('drill');
+    const evacuating = drill?.state === 'active' && drill.phase === 'evacuate';
+    const target = cap * (evacuating ? 0.05 : 1.1);
+    level += Math.sign(target - level) * Math.min(Math.abs(target - level), step * (evacuating ? 2 : 1));
     crowd.update({
-      count: Math.floor(Math.random() * venue.capacity),
+      count: Math.max(0, Math.round(level + (random() - 0.5) * cap * 0.02)),
       capturedAt: Date.now(),
       source: { kind: 'simulated', cameraId: crowd.cameraId },
     });
+  };
   tick();
   const timer = setInterval(tick, intervalMs);
   return () => clearInterval(timer);

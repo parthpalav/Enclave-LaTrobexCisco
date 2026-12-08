@@ -458,6 +458,18 @@ cd ..
 
 ## Running the project
 
+### Quick demo (one command, no cameras)
+
+Needs Node only. Once: `npm ci` in the repository root and in `server/`. Then, from the root:
+
+```bash
+npm run demo
+```
+
+It builds the dashboard and starts the relay on <http://localhost:5001>, drills only, with a scripted crowd that fills past DANGER in about a minute and empties while a drill evacuates. It prints the operator password (any name works). Open **<http://localhost:5001/demo>**: the operator console, an attendee phone and a billboard on one screen. Sign in, wait for DANGER, raise an **Overcrowding** drill, watch both screens switch, then end the drill and open **Incident history**. Web push is on: open `/display?audience=drill` in Chrome and tap *Alert me even when this page is closed* to get the alert with that page closed. The password, secret and push keys are kept in `.demo/` (git-ignored), so phones stay opted in between runs; delete it to start fresh. It only listens on this computer; `DEMO_HOST=0.0.0.0` opens it to the network, but phones need HTTPS for push, so use the Docker setup below for real phones.
+
+### Full setup
+
 Open **four terminals** in the repository root and start one service in each. Start them in this order.
 
 **Terminal 1: central server (port 5001)**
@@ -468,7 +480,7 @@ OPERATOR_PASSWORD='choose-one' CROWDSHIELD_SECRET='long-random-string' \
 CROWDVISION_URL=http://localhost:8000/api/v1 CROWD_CAMERA_ID=cam-1 npm start
 ```
 
-Without `OPERATOR_PASSWORD` the server prints a one-time password. Without `CROWDSHIELD_SECRET` operators are signed out on every restart. Use `SIMULATE_CROWD=1` instead of `CROWDVISION_URL` for a demo without cameras; the screens then label the numbers as simulated.
+Without `OPERATOR_PASSWORD` the server prints a one-time password. Without `CROWDSHIELD_SECRET` operators are signed out on every restart. Use `SIMULATE_CROWD=1` instead of `CROWDVISION_URL` for a demo without cameras: a scripted crowd that fills up and empties during a drill evacuation, labelled as simulated on every screen and never sent to live screens.
 
 **Terminal 2: CrowdVision heatmap engine (port 8000)**
 

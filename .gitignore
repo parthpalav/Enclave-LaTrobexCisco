@@ -50,3 +50,6 @@ backups/
 # Camera changes waiting for the database (CAMERA_INTENT_FILE default)
 Crowd-density_Heatmap/backend/state/
 release-evidence/
+
+# Demo data and settings (npm run demo)
+.demo/

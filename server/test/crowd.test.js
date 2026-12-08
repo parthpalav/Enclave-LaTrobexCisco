@@ -181,3 +181,25 @@ test('push is refused while the relay polls CrowdVision', async (t) => {
   assert.equal(res.status, 409);
   assert.equal((await res.json()).error, 'poll_is_authoritative');
 });
+
+test('the demo crowd fills past DANGER by itself and empties while a drill evacuates', (t) => {
+  t.mock.timers.enable({ apis: ['setInterval', 'Date'], now: Date.parse('2026-12-09T10:00:00Z') });
+  const { startSimulation } = require('../services/crowdFeeds');
+  const crowd = createCrowdState({ venue, authority: 'simulated' });
+  let drill = null;
+  const stop = startSimulation({ crowd, venue, store: { current: () => drill }, random: () => 0.5 });
+  t.after(stop);
+  const seen = [crowd.current().status];
+  for (let i = 0; i < 30; i++) {
+    t.mock.timers.tick(3000);
+    seen.push(crowd.current().status);
+  }
+  assert.equal(seen[0], 'SAFE');
+  assert.deepEqual([...new Set(seen)], ['SAFE', 'WARNING', 'DANGER'], 'climbs through each level in 90 s');
+  assert.equal(crowd.current().freshness, 'simulated');
+  drill = { state: 'active', phase: 'evacuate' };
+  for (let i = 0; i < 15; i++) t.mock.timers.tick(3000);
+  assert.equal(crowd.current().status, 'SAFE', 'an evacuation empties it within 45 s');
+  for (let i = 0; i < 10; i++) t.mock.timers.tick(3000);
+  assert.ok(crowd.current().count <= crowd.current().capacity * 0.1, 'nearly empty after 75 s');
+});
