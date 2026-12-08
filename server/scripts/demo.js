@@ -46,7 +46,7 @@ Object.assign(process.env, {
   SIMULATE_CROWD: '1',
   LIVE_ALERTS: 'disabled',
   OPERATOR_ACCOUNTS: '',
-  MANAGED_DISPLAYS: '',
+  MANAGED_DISPLAYS: 'stage-billboard:drill', // enrolled by the /demo page once an operator signs in
   CROWDVISION_URL: '',
 });
 
