@@ -65,7 +65,7 @@ function loadReceipts(file) {
   return receipts;
 }
 
-function initSocketHandler(io, { auth, store, venue, logger, crowd, liveEnabled = false, registry }) {
+function initSocketHandler(io, { auth, store, venue, logger, crowd, liveEnabled = false, registry, push = null }) {
   const managedDisplays = registry.displays;
   // incidentId -> Map(revision -> Map(deviceId -> receipt)), for current incidents only.
   // Enrolled-screen receipts are saved next to the incident state, so a restart never turns a screen that
@@ -236,6 +236,13 @@ function initSocketHandler(io, { auth, store, venue, logger, crowd, liveEnabled 
 
   function broadcast(incident) {
     io.to('operators').to(`audience:${incident.mode}`).emit('incident', incident);
+    // Push runs after the sockets and never holds them up; operators see how many push services took it.
+    if (push) {
+      push.notify(incident).then((result) => {
+        io.to('operators').emit('push-result', result);
+        if (result.sent) logger.info('Web push', `${incident.mode} rev ${incident.revision}: ${result.accepted}/${result.sent} accepted, ${result.gone} expired, ${result.failed} failed`);
+      });
+    }
   }
 
   function visibleIncidents(socket) {

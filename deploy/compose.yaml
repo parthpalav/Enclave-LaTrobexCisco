@@ -33,6 +33,9 @@ services:
       TELEMETRY_KEY: ${TELEMETRY_KEY:-}
       CROWDVISION_URL: http://crowdvision:8000/api/v1
       CROWD_CAMERA_ID: ${CROWD_CAMERA_ID:-cam-1}
+      VAPID_PUBLIC_KEY: ${VAPID_PUBLIC_KEY:-}
+      VAPID_PRIVATE_KEY: ${VAPID_PRIVATE_KEY:-}
+      VAPID_SUBJECT: ${VAPID_SUBJECT:-}
     volumes:
       - relay-data:/data
       # Backups go here, not into /data; still copy them off this host.
