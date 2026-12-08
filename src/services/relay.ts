@@ -32,12 +32,14 @@ export function randomId(): string {
     : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
-export function getDeviceId(): string {
+// One id per screen kind: a phone page and a billboard open in the same browser (the /demo stage) are two screens.
+export function getDeviceId(kind: string): string {
   const store = safeStorage('local');
-  const existing = store?.getItem(DEVICE_KEY);
+  const key = `${DEVICE_KEY}.${kind}`;
+  const existing = store?.getItem(key);
   if (existing) return existing;
   const id = randomId();
-  store?.setItem(DEVICE_KEY, id);
+  store?.setItem(key, id);
   return id;
 }
 

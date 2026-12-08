@@ -21,3 +21,4 @@ data/camera_tokens.json*
 data/recordings/
 **/.env
 .DS_Store
+.demo

@@ -3,6 +3,7 @@ const path = require('path');
 const { HAZARDS, buildPhaseMessages, publicVenue } = require('../lib/venue');
 const { MODES, CommandError } = require('../lib/incidentStore');
 const { publicCrowd } = require('../lib/crowdState');
+const { drillResults } = require('../lib/results');
 
 const CLIENT_TYPES = ['attendee', 'billboard'];
 const SOURCES = ['manual', 'seismos-drill'];
@@ -73,6 +74,7 @@ function initSocketHandler(io, { auth, store, venue, logger, crowd, liveEnabled 
   const receiptsFile = path.join(path.dirname(store.stateFile), `receipts-${venue.id}.json`);
   const receipts = loadReceipts(receiptsFile);
   const startedAt = new Date().toISOString();
+  const pushResults = new Map(); // incidentId -> Map(revision -> push result); memory only, like anonymous counts
   function saveReceipts() {
     const out = {};
     for (const [id, byRevision] of receipts) {
@@ -148,6 +150,7 @@ function initSocketHandler(io, { auth, store, venue, logger, crowd, liveEnabled 
     const keptIds = new Set([...MODES.map((m) => store.current(m)).filter(Boolean).map((i) => i.id), ...store.archivedIds()]);
     let pruned = false;
     for (const id of receipts.keys()) if (!keptIds.has(id)) pruned = receipts.delete(id);
+    for (const id of pushResults.keys()) if (!keptIds.has(id)) pushResults.delete(id);
     if (pruned) saveReceipts();
     let byRevision = receipts.get(incident.id);
     if (!byRevision) receipts.set(incident.id, (byRevision = new Map()));
@@ -225,6 +228,11 @@ function initSocketHandler(io, { auth, store, venue, logger, crowd, liveEnabled 
     };
   }
 
+  /** Per-step results of a held incident, from its audit steps, its receipts and the push results of this run. */
+  function resultsFor(incident, events) {
+    return drillResults({ incident, events, byRevision: receipts.get(incident.id) || new Map(), pushByRevision: pushResults.get(incident.id) });
+  }
+
   function emitDisplays() {
     io.to('operators').emit('managed-displays', registry.list());
   }
@@ -239,6 +247,8 @@ function initSocketHandler(io, { auth, store, venue, logger, crowd, liveEnabled 
     // Push runs after the sockets and never holds them up; operators see how many push services took it.
     if (push) {
       push.notify(incident).then((result) => {
+        if (!pushResults.has(incident.id)) pushResults.set(incident.id, new Map());
+        pushResults.get(incident.id).set(incident.revision, result);
         io.to('operators').emit('push-result', result);
         if (result.sent) logger.info('Web push', `${incident.mode} rev ${incident.revision}: ${result.accepted}/${result.sent} accepted, ${result.gone} expired, ${result.failed} failed`);
       });
@@ -404,7 +414,7 @@ function initSocketHandler(io, { auth, store, venue, logger, crowd, liveEnabled 
     });
   });
 
-  return { emitCrowd, emitDisplays, disconnectDevice, deliveryFor };
+  return { emitCrowd, emitDisplays, disconnectDevice, deliveryFor, resultsFor };
 }
 
 module.exports = { initSocketHandler, parseManagedDisplays };

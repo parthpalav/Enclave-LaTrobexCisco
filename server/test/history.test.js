@@ -147,3 +147,38 @@ test('the shared drill password can not record staff actions on a live incident'
   assert.equal(res.status, 403);
   assert.equal(res.body.error, 'named_account_required');
 });
+
+test('drill results say per step how fast screens, phones and push reached people, and who missed it', async (t) => {
+  const pushSend = async () => ({ statusCode: 201 });
+  const relay = await startRelay({ managedDisplays: screens, pushSend });
+  t.after(relay.close);
+  const token = auth.login('pw', 'Tester', venue.id);
+  relay.push.subscribe({ endpoint: 'https://fcm.googleapis.com/fcm/send/a', keys: { p256dh: 'x'.repeat(20), auth: 'y'.repeat(20) }, audience: 'drill' });
+  const op = await relay.operator();
+  const lobby = await relay.client(await relay.enrollDisplay('lobby-1'));
+  await relay.enrollDisplay('gate-2'); // enrolled but switched off
+  const phone = await relay.client({ clientType: 'attendee', audience: 'drill', deviceId: 'phone-1' });
+
+  const raised = (await emitAck(op, 'incident:raise', { hazard: 'OVERCROWDING', mode: 'drill' })).incident;
+  for (const s of [lobby, phone]) for (const stage of ['received', 'rendered', 'visible']) s.emit('incident:receipt', { incidentId: raised.id, revision: raised.revision, stage });
+  await waitFor(() => received(op, 'incident-receipts').some((r) => r.revision === raised.revision && r.rendered === 1 && r.managed?.rendered === 1));
+  await waitFor(() => received(op, 'push-result').some((r) => r.revision === raised.revision));
+  const cleared = (await emitAck(op, 'incident:clear', { incidentId: raised.id })).incident;
+
+  const { results } = (await api(relay, `/incidents/${raised.id}/timeline`, { token })).body;
+  assert.deepEqual(results.map((r) => [r.step, r.revision]), [['raise', raised.revision], ['clear', cleared.revision]]);
+  const [raise, clear] = results;
+  assert.equal(raise.actor, 'Tester');
+  assert.deepEqual({ ...raise.screens, firstMs: typeof raise.screens.firstMs }, { expected: 2, showed: 1, missing: ['gate-2'], firstMs: 'number', allMs: null });
+  assert.ok(raise.screens.firstMs < 2000);
+  assert.deepEqual({ received: raise.browsers.received, showed: raise.browsers.showed, inView: raise.browsers.inView }, { received: 1, showed: 1, inView: 1 });
+  assert.ok(raise.browsers.medianMs <= raise.browsers.slowestMs);
+  assert.deepEqual(raise.push, { sent: 1, accepted: 1, expired: 0, failed: 0 });
+  // Nobody drew the all-clear: both enrolled screens are missing it, and no browser showed it.
+  assert.deepEqual(clear.screens.missing, ['lobby-1', 'gate-2']);
+  assert.equal(clear.browsers.showed, 0);
+
+  // The export carries the same results.
+  const exported = (await api(relay, `/incidents/${raised.id}/export`, { token })).body;
+  assert.deepEqual(exported.results.map((r) => r.step), ['raise', 'clear']);
+});

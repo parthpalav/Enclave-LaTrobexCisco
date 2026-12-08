@@ -212,7 +212,7 @@ export function useSocket({ clientType, audience: requestedAudience = 'live', to
           ? { token }
           : displaySession
             ? { clientType, audience, deviceId: displaySession.deviceId, deviceSession: displaySession.session }
-            : { clientType, audience, deviceId: getDeviceId() },
+            : { clientType, audience, deviceId: getDeviceId(clientType) },
     });
     socketRef.current = socket;
 
