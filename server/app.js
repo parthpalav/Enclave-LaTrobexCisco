@@ -7,6 +7,7 @@ const { Server } = require('socket.io');
 const defaultLogger = require('./utils/logger');
 const { initSocketHandler } = require('./socket/socketHandler');
 const { publicVenue } = require('./lib/venue');
+const { CommandError, STAFF_ACTIONS } = require('./lib/incidentStore');
 
 const LOGIN_WINDOW_MS = 60_000;
 const LOGIN_MAX_FAILURES = 5;
@@ -153,6 +154,73 @@ function createRelay({ venue, auth, store, crowd = null, logger = defaultLogger,
 
   relay.get('/incidents', requireOperator, (req, res) => {
     res.json({ current: store.snapshot(), audit: store.recentAudit(100) });
+  });
+
+  // Incident history for staff: same sign-in as the console. Nothing here holds credentials or personal data
+  // beyond operator names, screen ids and times.
+  relay.get('/incidents/history', requireOperator, (req, res) => {
+    try {
+      res.json({ incidents: store.history() });
+    } catch (err) {
+      logger.alert('Incident history unreadable', err.message);
+      res.status(500).json({ error: 'history_unavailable' });
+    }
+  });
+
+  const timeline = (id) => {
+    const found = store.timeline(id);
+    if (!found) return null;
+    const incident = store.findAny(id);
+    return { ...found, delivery: incident ? sockets.deliveryFor(incident) : null };
+  };
+
+  relay.get('/incidents/:id/timeline', requireOperator, (req, res) => {
+    try {
+      const found = timeline(req.params.id);
+      if (!found) return res.status(404).json({ error: 'not_found' });
+      res.json(found);
+    } catch (err) {
+      logger.alert('Incident timeline unreadable', err.message);
+      res.status(500).json({ error: 'history_unavailable' });
+    }
+  });
+
+  relay.get('/incidents/:id/export', requireOperator, (req, res) => {
+    try {
+      const found = timeline(req.params.id);
+      if (!found) return res.status(404).json({ error: 'not_found' });
+      logger.info('Incident exported', `${req.params.id} by ${req.operator.name}`);
+      audit({ action: 'incident_exported', incidentId: req.params.id, actor: req.operator.name });
+      res.setHeader('Content-Disposition', `attachment; filename="incident-${req.params.id.replace(/[^A-Za-z0-9-]/g, '')}.json"`);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ format: 'crowdshield-incident-export/1', venueId: venue.id, exportedAt: new Date().toISOString(), exportedBy: req.operator.name, ...found });
+    } catch (err) {
+      logger.alert('Incident export failed', err.message);
+      res.status(500).json({ error: 'history_unavailable' });
+    }
+  });
+
+  // A person's acknowledgement or manual escalation. It changes no screen. Live incidents need a named account,
+  // like every other live action.
+  relay.post('/incidents/:id/staff-actions', requireOperator, (req, res) => {
+    const { action, revision, note = '', requestId, issuedAt } = req.body || {};
+    if (!STAFF_ACTIONS.includes(action) || !Number.isInteger(revision) || typeof note !== 'string' || note.length > 500 ||
+        typeof requestId !== 'string' || !/^[A-Za-z0-9_-]{1,80}$/.test(requestId)) {
+      return res.status(400).json({ error: 'invalid_request' });
+    }
+    if (req.operator.shared && store.findAny(req.params.id)?.mode === 'live') return res.status(403).json({ error: 'named_account_required' });
+    try {
+      const result = store.recordStaffAction({ incidentId: req.params.id, revision, action, actor: req.operator.name, note: note.trim(), requestId, issuedAt });
+      if (!result.replayed) logger.info(`Staff ${action}`, `${req.params.id} rev ${revision} by ${req.operator.name}`);
+      res.status(result.replayed ? 200 : 201).json(result);
+    } catch (err) {
+      if (err instanceof CommandError) {
+        const status = { not_found: 404, revision_changed: 409, request_id_reused: 409 }[err.code] || 400;
+        return res.status(status).json({ error: err.code, ...(err.incident ? { incident: err.incident } : {}) });
+      }
+      logger.alert('Staff action not saved', err.message);
+      res.status(500).json({ error: 'storage_failed' });
+    }
   });
 
   // Camera bridges or edge nodes can push counts here instead of being polled.

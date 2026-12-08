@@ -72,6 +72,7 @@ function initSocketHandler(io, { auth, store, venue, logger, crowd, liveEnabled 
   // drew an alert into "missing". Anonymous browser counts stay in memory: they are tallies, not a roster.
   const receiptsFile = path.join(path.dirname(store.stateFile), `receipts-${venue.id}.json`);
   const receipts = loadReceipts(receiptsFile);
+  const startedAt = new Date().toISOString();
   function saveReceipts() {
     const out = {};
     for (const [id, byRevision] of receipts) {
@@ -143,9 +144,10 @@ function initSocketHandler(io, { auth, store, venue, logger, crowd, liveEnabled 
 
   /** The receipts of one revision. The current revision's bucket is opened on demand; older ones only exist if they were opened while current. */
   function revisionReceipts(incident, revision = incident.revision) {
-    const currentIds = new Set(MODES.map((m) => store.current(m)).filter(Boolean).map((i) => i.id));
+    // Archived incidents keep their screen receipts too, so their delivery can be reconstructed later.
+    const keptIds = new Set([...MODES.map((m) => store.current(m)).filter(Boolean).map((i) => i.id), ...store.archivedIds()]);
     let pruned = false;
-    for (const id of receipts.keys()) if (!currentIds.has(id)) pruned = receipts.delete(id);
+    for (const id of receipts.keys()) if (!keptIds.has(id)) pruned = receipts.delete(id);
     if (pruned) saveReceipts();
     let byRevision = receipts.get(incident.id);
     if (!byRevision) receipts.set(incident.id, (byRevision = new Map()));
@@ -194,6 +196,32 @@ function initSocketHandler(io, { auth, store, venue, logger, crowd, liveEnabled 
       state: incident.state,
       ...revisionResult(incident, incident.revision, current),
       revisions: [...byRevision.keys()].sort((a, b) => a - b).map((rev) => revisionResult(incident, rev, byRevision.get(rev))),
+    };
+  }
+
+  /**
+   * Delivery evidence for any held incident, current or archived: per revision the counts, and per expected
+   * screen when it received, drew and showed each revision. Anonymous browser tallies are memory only, so
+   * after a restart only enrolled screens have evidence; heldRevisions says which revisions any is held for.
+   */
+  function deliveryFor(incident) {
+    const byRevision = receipts.get(incident.id) || new Map();
+    const held = [...byRevision.keys()].sort((a, b) => a - b);
+    const online = new Set(displays().filter((s) => s.data.managed).map((s) => s.data.deviceId));
+    return {
+      heldRevisions: held,
+      maxRevisionsHeld: MAX_REVISIONS_KEPT,
+      anonymousCountsSince: startedAt,
+      revisions: held.map((rev) => revisionResult(incident, rev, byRevision.get(rev))),
+      screens: (incident.expectedDevices || []).map((id) => {
+        const stages = {};
+        for (const rev of held) {
+          const r = byRevision.get(rev).get(id);
+          if (r) stages[rev] = { receivedAt: r.receivedAt || null, renderedAt: r.renderedAt || null, visibleAt: r.visibleAt || null, late: Boolean(r.late) };
+        }
+        const drawn = held.filter((rev) => stages[rev]?.renderedAt);
+        return { id, online: online.has(id), lastRenderedRevision: drawn.length ? drawn[drawn.length - 1] : null, everRendered: drawn.length > 0, byRevision: stages };
+      }),
     };
   }
 
@@ -369,7 +397,7 @@ function initSocketHandler(io, { auth, store, venue, logger, crowd, liveEnabled 
     });
   });
 
-  return { emitCrowd, emitDisplays, disconnectDevice };
+  return { emitCrowd, emitDisplays, disconnectDevice, deliveryFor };
 }
 
 module.exports = { initSocketHandler, parseManagedDisplays };
